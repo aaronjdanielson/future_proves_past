@@ -13,7 +13,8 @@ TABLE_NAMES = ("units", "competition_periods", "games")  # smallest first: a dty
 OPTIONAL_TABLE_NAMES = ("players",                      # v8 and later (D-050): bios for every player in games or units
                         "player_prior_league", "destination_context", "intl_rapm_anchor", "on3_rankings",   # v11 (D-065) blocks
                         "hs_school",                                              # v12 (D-091): high school strength
-                        "lower_division_lines")                                   # v18 (D-101): RealGM lower-division seasons
+                        "lower_division_lines",                                   # v18 (D-101): RealGM lower-division seasons
+                        "season_summaries")                                       # v21 (D-139): season summaries for the summary channel
 
 
 def write_tables(tables: dict, out_dir: Path, *, config: dict, fingerprints: dict) -> dict:

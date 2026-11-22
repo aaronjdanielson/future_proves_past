@@ -38,13 +38,20 @@ from torch import nn
 from torch.nn import functional as Fn
 
 from .distributions import SeasonParameters
-from .production import MAKE_ATTEMPTS, RATE_NAMES
+from . import conditional_law as CL
+from .production import MAKE_ATTEMPTS, RATE_GAMMA_MIN, RATE_NAMES, VOLUME_CENTER
 from . import features as F
 
 D = 32
 HIDDEN = 64
 EMBED = 8
 DTYPE64 = torch.float64
+EB_PRIOR_MEANS = [0.50, 0.33, 0.70]   # D-141: initial prior make probabilities, 2P, 3P, FT
+EB_PRIOR_STRENGTH = 10.0              # D-141: initial prior strength in attempts (Daly-Grafstein & Bornn's tuned value)
+
+
+def _inv_softplus(y: float) -> float:
+    return float(math.log(math.expm1(y)))
 
 
 def _mlp(inp: int, out: int = D, hidden: int = HIDDEN) -> nn.Sequential:
@@ -70,15 +77,40 @@ def masked_mean(e: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
     return (e * w.unsqueeze(-1)).sum(dim=1) / total.clamp(min=1e-12)
 
 
+class SummaryEncoder(nn.Module):
+    """D-139 (paper sec:summary, eq:summary): encodes each season-summary record (standardized totals and rates, exposure,
+    years before the target, level) and returns the exposure-weighted mean and a presence flag per example. Records are
+    separate inputs, never pseudo-games; a period enters here only when no game logs cover it."""
+
+    def __init__(self, n_fields: int = len(F.SUMMARY_FIELDS), width: int = D, hidden: int = HIDDEN, n_levels: int = len(F.SUMMARY_LEVEL_CODES)):
+        super().__init__()
+        self.level = nn.Embedding(n_levels + 1, EMBED)
+        self.net = _mlp(2 * n_fields + EMBED, width, hidden)
+
+    def forward(self, sb: dict) -> tuple[torch.Tensor, torch.Tensor]:
+        h = self.net(torch.cat([sb["x"], sb["mask"].float(), self.level(sb["level"])], dim=-1))      # [B, S, D]
+        w = sb["weight"] * sb["valid"]
+        return masked_mean(h, w), sb["present"]
+
+
 class ChannelPool(nn.Module):
     """Fixed-weight summaries, contrasts, evidence, and fusion for one channel."""
 
-    def __init__(self, half_life_years: float = F.HALF_LIFE_YEARS, width: int = D, hidden: int = HIDDEN, attention: bool = False):
+    def __init__(self, half_life_years: float = F.HALF_LIFE_YEARS, width: int = D, hidden: int = HIDDEN, attention: bool = False,
+                 eb_shooting: bool = False):
         super().__init__()
         self.half_life = half_life_years
         self.width = width
         self.season_projection = nn.Linear(2 * width + 2, width)
         n_in = 4 * width + width + 1 + len(F.EVIDENCE_NAMES) + 3   # hL, hR, dRL, dseason, z_sum, flag, evidence, m_hist
+        # D-141 (after Daly-Grafstein & Bornn 2019): an empirical-Bayes summary of the channel's shooting from its sufficient
+        # statistics (total makes and attempts per shot type), shrunk toward a learned prior mean with a learned strength in
+        # attempts; nine inputs join the fusion. Off by default, so earlier runs load unchanged.
+        self.eb_shooting = bool(eb_shooting)
+        if self.eb_shooting:
+            n_in += 3 * len(EB_PRIOR_MEANS)
+            self.eb_mean_logit = nn.Parameter(torch.logit(torch.tensor(EB_PRIOR_MEANS)))
+            self.eb_strength_raw = nn.Parameter(torch.full((len(EB_PRIOR_MEANS),), _inv_softplus(EB_PRIOR_STRENGTH - 1.0)))
         # D-074: a learned attention mean h_A over the game encodings joins the fusion input; zero-initialized scores
         # make the attention uniform at the start, so training decides which games count.
         self.score = nn.Linear(width, 1) if attention else None
@@ -89,7 +121,8 @@ class ChannelPool(nn.Module):
         self.fusion = _mlp(n_in, width, hidden)
         self.empty = nn.Parameter(torch.zeros(width))
 
-    def forward(self, e: torch.Tensor, ch: dict) -> torch.Tensor:
+    def forward(self, e: torch.Tensor, ch: dict, summary: tuple | None = None) -> torch.Tensor:
+        """``summary`` (D-139): (z_sum [B, D], present [B]) from the summary encoder, filling the slot the fusion always had."""
         valid = ch["valid"]                                           # [B, T]
         w = ch["weight"] * valid
         h_l = masked_mean(e, w)
@@ -98,17 +131,44 @@ class ChannelPool(nn.Module):
         d_rl = h_r - h_l
         d_season, flags = self.contrasts(e, ch, w)
         B = e.shape[0]
-        z_sum = torch.zeros(B, self.width, device=e.device)            # summary channel: not yet populated
-        z_flag = torch.zeros(B, 1, device=e.device)
-        present = ch["present"].float().unsqueeze(-1)
+        if summary is None:
+            z_sum = torch.zeros(B, self.width, device=e.device)        # no summary channel (every run before D-139)
+            z_flag = torch.zeros(B, 1, device=e.device)
+            present = ch["present"].float().unsqueeze(-1)
+        else:
+            has = summary[1].to(e.device)
+            z_sum = torch.where(has.unsqueeze(-1), summary[0], torch.zeros_like(summary[0]))
+            z_flag = has.float().unsqueeze(-1)
+            present = (ch["present"] | has).float().unsqueeze(-1)     # a player known only from summaries is present
         m_hist = torch.cat([present, flags], dim=-1)
         parts = [h_l, h_r, d_rl, d_season, z_sum, z_flag, ch["evidence"], m_hist]
+        if self.eb_shooting:
+            parts.append(self.eb_features(ch) * present)
         if self.score is not None:
             scores = self.score(e).squeeze(-1).masked_fill(~valid, -1e9)   # [B, T]; invalid rows get no weight
             attn = torch.softmax(scores, dim=1) * valid.float()
             parts.insert(3, (e * attn.unsqueeze(-1)).sum(dim=1))          # h_A
         fused = self.fusion(torch.cat(parts, dim=-1))
         return torch.where(present.bool(), fused, self.empty.expand(B, self.width))
+
+    def eb_prior(self) -> tuple[torch.Tensor, torch.Tensor]:
+        """(prior mean, prior strength in attempts) per shot type: 2P, 3P, FT."""
+        return torch.sigmoid(self.eb_mean_logit), Fn.softplus(self.eb_strength_raw) + 1.0
+
+    def eb_features(self, ch: dict) -> torch.Tensor:
+        """D-141: totals over the valid games with known counts, posterior mean (K + κμ)/(A + κ) and its SD, as
+        [10(p̂ − μ), 10·SD, log(1 + A)/3] per shot type ([B, 9])."""
+        S = len(EB_PRIOR_MEANS)
+        if "shots" not in ch:                                         # batches built without shot counts (pool batches)
+            return torch.zeros(ch["valid"].shape[0], 3 * S, device=ch["valid"].device)
+        known = (ch["shots_known"] & ch["valid"].unsqueeze(-1)).float()
+        shots = ch["shots"]
+        attempts = (shots[..., 0::2] * known).sum(dim=1)              # [B, S]
+        makes = torch.minimum((shots[..., 1::2] * known).sum(dim=1), attempts)
+        mu, kappa = self.eb_prior()
+        p = (makes + kappa * mu) / (attempts + kappa)
+        sd = torch.sqrt(p * (1.0 - p) / (attempts + kappa + 1.0))
+        return torch.cat([10.0 * (p - mu), 10.0 * sd, torch.log1p(attempts) / 3.0], dim=-1)
 
     def contrasts(self, e, ch, w):
         valid, season, order = ch["valid"], ch["season"], ch["order"]
@@ -193,9 +253,20 @@ class OutcomeHeads(nn.Module):
     """
     ORDER = ["pi_g", "alpha_g", "beta_g", "alpha_j", "beta_j", "nu", "alpha_m", "beta_m", "pi_m"]
 
-    def __init__(self, reference: SeasonParameters | None = None, init_scale: float = 0.05, width: int = D, head_hidden: int = 0):
+    def __init__(self, reference: SeasonParameters | None = None, init_scale: float = 0.05, width: int = D, head_hidden: int = 0,
+                 volume_law: bool = False, linked_law: bool = False, conditional_law: bool = False):
         super().__init__()
+        if linked_law and conditional_law:
+            raise ValueError("the linked (D-147 09:30) and conditional season laws are exclusive")
         p = reference or SeasonParameters()
+        # D-130: the volume-aware makes law — one learned scalar per shot type, shared by all players, starting at 0 (the
+        # law without it); the centring constants are fixed. Absent (None) unless requested, so earlier runs load unchanged.
+        self.makes_gamma = nn.Parameter(torch.zeros(len(MAKE_ATTEMPTS))) if volume_law else None
+        # D-147: the linked season law — two minutes links (appearances, starts) and one rate exponent per rate on minutes
+        # per game, shared by all players, starting at 0 (the law without links). Absent unless requested.
+        self.minutes_link = nn.Parameter(torch.zeros(2)) if linked_law else None
+        self.rate_gamma = nn.Parameter(torch.zeros(len(RATE_NAMES))) if linked_law else None
+        self.register_buffer("makes_center", torch.tensor([VOLUME_CENTER[n] for n in MAKE_ATTEMPTS], dtype=DTYPE64), persistent=False)
         prod = p.production
         fl = PARAMETER_FLOORS
         self.n_out = 9 + 2 * len(RATE_NAMES) + 2 * len(MAKE_ATTEMPTS)
@@ -203,6 +274,13 @@ class OutcomeHeads(nn.Module):
         # weights are scaled down at init either way, so the heads start at the reference intercepts.
         self.pre = nn.Sequential(nn.Linear(width, head_hidden), nn.GELU()) if head_hidden > 0 else None
         self.linear = nn.Linear(head_hidden if head_hidden > 0 else width, self.n_out)
+        # D-147 amendment: the conditional season law's per-player coefficients, c(u) = W u + b, from the same input as the
+        # parameter map. W and b start at zero, so the law starts as the reference law. Absent unless requested.
+        self.cond = None
+        if conditional_law:
+            self.cond = nn.Linear(head_hidden if head_hidden > 0 else width, CL.N_COEFFICIENTS)
+            nn.init.zeros_(self.cond.weight)
+            nn.init.zeros_(self.cond.bias)
         with torch.no_grad():
             self.linear.weight.mul_(init_scale)
             bias = [_logit_within(p.participation_probability), _inverse_softplus_above(p.games_alpha, fl["alpha_g"]),
@@ -220,7 +298,8 @@ class OutcomeHeads(nn.Module):
         self.foul_limit_per_game = int(prod.foul_limit_per_game)
 
     def forward(self, u: torch.Tensor) -> dict:
-        raw = self.linear(u if self.pre is None else self.pre(u)).to(DTYPE64)
+        h = u if self.pre is None else self.pre(u)
+        raw = self.linear(h).to(DTYPE64)
         k, r, m = 9, len(RATE_NAMES), len(MAKE_ATTEMPTS)
         fl = PARAMETER_FLOORS
         lo, hi = PROBABILITY_BOUNDS
@@ -237,6 +316,14 @@ class OutcomeHeads(nn.Module):
                "rates": pos(raw[:, k:k + r], "rates"), "dispersions": pos(raw[:, k + r:k + 2 * r], "dispersions"),
                "makes_alpha": pos(raw[:, k + 2 * r:k + 2 * r + m], "makes_alpha"),
                "makes_beta": pos(raw[:, k + 2 * r + m:], "makes_beta")}
+        if self.makes_gamma is not None:
+            out["makes_gamma"] = self.makes_gamma.to(DTYPE64).expand(raw.shape[0], -1)
+            out["makes_center"] = self.makes_center.to(raw.device).expand(raw.shape[0], -1)
+        if self.minutes_link is not None:                                   # D-147
+            out["minutes_link"] = self.minutes_link.to(DTYPE64).expand(raw.shape[0], -1)
+            out["rate_gamma"] = self.rate_gamma.to(DTYPE64).clamp(min=RATE_GAMMA_MIN).expand(raw.shape[0], -1)
+        if self.cond is not None:                                           # D-147 amendment
+            out.update(CL.split_coefficients(self.cond(h).to(DTYPE64)))
         return out
 
 
@@ -263,7 +350,8 @@ class PretrainHead(nn.Module):
 
 
 ARCHITECTURE_DEFAULTS = {"width": D, "hidden": HIDDEN, "direction_film": False, "future_head": False,
-                         "head_hidden": 0, "attention_pool": False, "static_branch": False}
+                         "head_hidden": 0, "attention_pool": False, "static_branch": False, "volume_law": False,
+                         "summary_channel": False, "eb_shooting": False}
 
 
 class EvidenceGate(nn.Module):
@@ -281,7 +369,9 @@ class EvidenceGate(nn.Module):
         ev = torch.stack([batch["intl"]["present"].float(), batch["ncaa"]["present"].float(),
                           batch["intl"]["evidence"][:, 0], batch["ncaa"]["evidence"][:, 0]], dim=-1)
         return torch.sigmoid(self.linear(ev))
-ARCHITECTURE_KEYS = tuple(ARCHITECTURE_DEFAULTS)      # the constructor arguments a recorded architecture may carry
+# The constructor arguments a recorded architecture may carry. D-147's "linked_law" is recorded only when on, so it is a key
+# here but not a default: the manifests of runs without it are unchanged.
+ARCHITECTURE_KEYS = tuple(ARCHITECTURE_DEFAULTS) + ("linked_law", "conditional_law")   # the D-147 amendment's key likewise
 
 
 class ReferenceTower(nn.Module):
@@ -290,16 +380,25 @@ class ReferenceTower(nn.Module):
     def __init__(self, vocab_sizes: list[int], static_vocab_sizes: list[int], reference: SeasonParameters | None = None,
                  n_context: int = 0, n_fields: int | None = None, n_static: int | None = None,
                  width: int = D, hidden: int = HIDDEN, direction_film: bool = False, future_head: bool = False,
-                 head_hidden: int = 0, attention_pool: bool = False, static_branch: bool = False):
+                 head_hidden: int = 0, attention_pool: bool = False, static_branch: bool = False, volume_law: bool = False,
+                 summary_channel: bool = False, eb_shooting: bool = False, linked_law: bool = False, conditional_law: bool = False):
         super().__init__()
         self.architecture = {"width": int(width), "hidden": int(hidden), "direction_film": bool(direction_film), "future_head": bool(future_head),
-                             "head_hidden": int(head_hidden), "attention_pool": bool(attention_pool), "static_branch": bool(static_branch)}
+                             "head_hidden": int(head_hidden), "attention_pool": bool(attention_pool), "static_branch": bool(static_branch),
+                             "volume_law": bool(volume_law), "summary_channel": bool(summary_channel), "eb_shooting": bool(eb_shooting)}
+        if linked_law:              # D-147; recorded only when on, so the manifests of runs without it are unchanged
+            self.architecture["linked_law"] = True
+        if conditional_law:         # D-147 amendment; likewise recorded only when on
+            self.architecture["conditional_law"] = True
+        # D-139: one summary encoder shared by the two channels; absent unless requested, so earlier runs load unchanged
+        self.summary_encoder = SummaryEncoder(width=width, hidden=hidden) if summary_channel else None
         # Input widths follow the run's feature schema (D-065); the defaults are the registered v7 widths.
         self.encoder = GameEncoder(len(F.FIELD_NAMES) if n_fields is None else int(n_fields), vocab_sizes, width=width, hidden=hidden)
-        self.pool_intl = ChannelPool(width=width, hidden=hidden, attention=attention_pool)
-        self.pool_ncaa = ChannelPool(width=width, hidden=hidden, attention=attention_pool)
+        self.pool_intl = ChannelPool(width=width, hidden=hidden, attention=attention_pool, eb_shooting=eb_shooting)
+        self.pool_ncaa = ChannelPool(width=width, hidden=hidden, attention=attention_pool, eb_shooting=eb_shooting)
         self.translator = Translator(static_vocab_sizes, n_static, width=width, hidden=hidden, direction_film=direction_film)
-        self.heads = OutcomeHeads(reference, width=width, head_hidden=head_hidden)
+        self.heads = OutcomeHeads(reference, width=width, head_hidden=head_hidden, volume_law=volume_law, linked_law=linked_law,
+                                  conditional_law=conditional_law)
         self.pretrain_head = PretrainHead(self.encoder, n_context, reference, width=width, hidden=hidden) if n_context else None
         self.future_head = nn.Linear(width, 1) if future_head else None
         # D-097: a static-only branch (the same static, category and time inputs, no game channels) that only forward
@@ -311,11 +410,16 @@ class ReferenceTower(nn.Module):
     def reset_heads(self, reference: SeasonParameters | None = None) -> None:
         """Fresh outcome heads at ``reference``, with this tower's recorded head architecture (width, head_hidden), so a
         pretrained tower's forward heads match what its manifest says (D-095)."""
-        self.heads = OutcomeHeads(reference, width=self.architecture["width"], head_hidden=self.architecture["head_hidden"])
+        self.heads = OutcomeHeads(reference, width=self.architecture["width"], head_hidden=self.architecture["head_hidden"],
+                                  volume_law=self.architecture.get("volume_law", False), linked_law=self.architecture.get("linked_law", False),
+                                  conditional_law=self.architecture.get("conditional_law", False))
 
     def represent(self, batch: dict) -> torch.Tensor:
-        h_intl = self.pool_intl(self.encoder(batch["intl"]), batch["intl"])
-        h_ncaa = self.pool_ncaa(self.encoder(batch["ncaa"]), batch["ncaa"])
+        s_intl = s_ncaa = None
+        if self.summary_encoder is not None and "intl_sum" in batch:                     # pool batches carry no summaries
+            s_intl, s_ncaa = self.summary_encoder(batch["intl_sum"]), self.summary_encoder(batch["ncaa_sum"])
+        h_intl = self.pool_intl(self.encoder(batch["intl"]), batch["intl"], s_intl)
+        h_ncaa = self.pool_ncaa(self.encoder(batch["ncaa"]), batch["ncaa"], s_ncaa)
         u = self.translator(h_intl, h_ncaa, batch)
         if self.static_branch is None:
             return u

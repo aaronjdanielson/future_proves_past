@@ -56,7 +56,20 @@ def main(argv=None) -> int:
     build.add_argument("--out", type=Path, required=True, help="New directory for the tables and manifest")
     build.add_argument("--first-season", type=int, default=2003)
     build.add_argument("--last-season", type=int, default=2026)
-    build.add_argument("--stores", type=Path, help="JSON mapping of store names to paths; defaults to the Dropbox locations")
+    build.add_argument("--stores", type=Path, help="with --source stores: JSON mapping of store names to frozen copies; "
+                       "defaults to cache/snapshots/stores_v19 (sibling projects' live databases are refused)")
+    build.add_argument("--source", choices=["stores", "portal"], default="portal",
+                       help="D-135 and the ecosystem rule of 2026-11-18: 'portal' (default) reads portal_pivot_db or a frozen "
+                            "copy of its db/ directory (--portal-db); 'stores' only reproduces archived builds from frozen copies")
+    build.add_argument("--portal-db", type=Path, default=None, help="the portal's db/ directory or a frozen copy of it")
+    build.add_argument("--dob-rule", choices=["provider", "pre_college"], default="provider",
+                       help="D-137: 'pre_college' keeps a birth date only when a source showed it before college (portal only)")
+    build.add_argument("--intl-ratings-refit", action="store_true",
+                       help="D-144: kenpom's international team ratings were refitted on the provider's seasons (verified import); "
+                            "without it, ratings for league-seasons in intl.season_repairs are left missing")
+    build.add_argument("--intl-shifts-refit", action="store_true",
+                       help="D-144: intl_approx_rapm's league calibration shifts were refitted on the provider's seasons; without it, "
+                            "shifts for repaired league-seasons are left missing")
     counts = sub.add_parser("fold-counts", help="Per-fold unit, window, and pool counts from assembled tables")
     counts.add_argument("--tables", type=Path, required=True)
     counts.add_argument("--out", type=Path, required=True)
@@ -64,9 +77,10 @@ def main(argv=None) -> int:
     train = sub.add_parser("train", help="Train and score one arm on one rolling fold (needs torch, pandas)")
     train.add_argument("--tables", type=Path, required=True)
     train.add_argument("--fold", type=int, required=True)
-    train.add_argument("--arm", choices=["A", "AR", "B", "C", "C_shuf"], default="A",
-                       help="A forward; AR = A + reconstruction (no pretraining); B pretrained; C = B + reconstruction; C_shuf control")
-    train.add_argument("--lambda-plus", type=float, default=1.0, help="reconstruction weight for C, C_shuf, AR (grid {0.1, 0.3, 1})")
+    train.add_argument("--arm", choices=["A", "AR", "AR_shuf", "B", "C", "C_shuf"], default="A",
+                       help="A forward; AR = A + reconstruction (no pretraining); AR_shuf = AR with shuffled pairing (D-143); "
+                            "B pretrained; C = B + reconstruction; C_shuf control")
+    train.add_argument("--lambda-plus", type=float, default=1.0, help="reconstruction weight for C, C_shuf, AR, AR_shuf (grid {0.1, 0.3, 1})")
     train.add_argument("--pretrain-epochs", type=int, default=3)
     train.add_argument("--pretrain-examples", type=int, default=60000)
     train.add_argument("--model", choices=["tower", "aggregate"], default="tower", help="reference tower or the aggregated-feature baseline")
@@ -98,9 +112,11 @@ def main(argv=None) -> int:
                        help="D-065: 'auto' = v8 when the tables carry recruit_status else v7 (the pre-D-065 rule); v9 adds --feature-blocks")
     train.add_argument("--feature-blocks", default=None,
                        help="v9 blocks, comma-separated (default: all): prior_league, usage, destination, intl_rapm, on3")
-    train.add_argument("--cross-stop", type=int, choices=[0, 1], default=None,
-                       help="D-067: early-stop on this half of the validation season's players (fixed split); the other half "
-                            "trains. Run 0 and 1 as a pair and pool them; the test season stays fully held out")
+    train.add_argument("--cross-stop", type=int, default=None,
+                       help="D-067: early-stop on this part (0 … folds-1) of the validation season's players (fixed split); the "
+                            "other parts train. Run every part and pool the fits; the test season stays fully held out")
+    train.add_argument("--cross-stop-folds", type=int, default=2,
+                       help="number of fixed parts for --cross-stop (2 = the D-067 halves; 5 = the K = 5 ensemble, 2026-11-20)")
     train.add_argument("--width", type=int, default=32, help="D-070: representation width (registered 32)")
     train.add_argument("--hidden", type=int, default=64, help="D-070: MLP hidden size (registered 64)")
     train.add_argument("--direction-film", action="store_true", help="D-070: direction-conditioned scale and shift in the translator")
@@ -109,6 +125,22 @@ def main(argv=None) -> int:
     train.add_argument("--average-last", type=int, default=1, help="D-070: average the weights of this many epochs ending at the best (1 = off)")
     train.add_argument("--head-hidden", type=int, default=0, help="D-074: GELU hidden layer of this size before the outcome heads (0 = registered linear heads)")
     train.add_argument("--attention-pool", action="store_true", help="D-074: learned attention mean over the games in each channel's fusion input")
+    train.add_argument("--summary-channel", action="store_true",
+                       help="D-139: season summaries (lower-division seasons, Division I seasons without logs, international seasons without "
+                            "box scores) enter a summary encoder beside the game channels (tables v21 and later)")
+    train.add_argument("--eb-shooting", action="store_true",
+                       help="D-141 (after Daly-Grafstein & Bornn 2019): each channel's total makes and attempts per shot type, shrunk "
+                            "toward a learned prior mean with a learned strength in attempts, join the channel fusion")
+    train.add_argument("--linked-season", action="store_true",
+                       help="D-147: the linked season law — the minutes share's mean moves with the season's appearances and starts, "
+                            "and each per-40 rate with minutes per game (twelve learned scalars starting at 0, the law without links)")
+    train.add_argument("--conditional-season", action="store_true",
+                       help="D-147 amendment: the conditional season law — starts depend on appearances, the minutes share on "
+                            "appearances and starts, each per-40 rate on minutes per game, through per-player coefficients on "
+                            "a fixed hat basis (72 per player-season, map initialized at 0, the law without dependence)")
+    train.add_argument("--shooting-law", choices=["fixed", "volume"], default="fixed",
+                       help="D-130: 'volume' lets accuracy move with the season's attempts (three learned scalars, one per shot type); "
+                            "'fixed' is the law of every earlier run")
     train.add_argument("--train-overtime-tail", type=float, default=None,
                        help="gradient steps only: sum overtime for rows with unobserved overtime until the omitted Poisson mass is below this (e.g. 1e-10) "
                             "instead of the rigorous adaptive bound; every score keeps the adaptive rule (default: off)")
@@ -189,10 +221,21 @@ def main(argv=None) -> int:
             from .data.stores import Stores
             from .data.tables import write_tables
             paths = json.loads(args.stores.read_text()) if args.stores else None
-            with (Stores(paths) if paths else Stores()) as stores:
+            if args.source == "portal" and paths is not None:
+                raise SystemExit("--stores maps legacy store copies; pass --source stores with it (the default source is the portal)")
+            if args.source == "portal":
+                from .data.portal_stores import PortalStores
+                opener = PortalStores(**({"db_dir": args.portal_db} if args.portal_db else {}), dob_rule=args.dob_rule)
+            else:
+                if args.dob_rule != "provider":
+                    raise SystemExit("--dob-rule pre_college needs --source portal (the dated evidence lives there)")
+                opener = Stores(paths) if paths else Stores()
+            with opener as stores:
                 config = {"seasons": [args.first_season, args.last_season], "lag_days": spec_lag(spec, args.project),
-                          "specification": spec}
-                tables = build_tables(stores, seasons=(args.first_season, args.last_season), lag_days=config["lag_days"])
+                          "specification": spec, "source": args.source, "dob_rule": args.dob_rule,
+                          "intl_ratings_refit": bool(args.intl_ratings_refit), "intl_shifts_refit": bool(args.intl_shifts_refit)}
+                tables = build_tables(stores, seasons=(args.first_season, args.last_season), lag_days=config["lag_days"],
+                                      intl_ratings_refit=bool(args.intl_ratings_refit), intl_shifts_refit=bool(args.intl_shifts_refit))
                 payload = write_tables(tables, args.out, config=config, fingerprints=stores.fingerprints())
             result = {"saved": str(args.out), "tables": {k: v["rows"] for k, v in payload["tables"].items()},
                       "audit": payload["audit"]}
@@ -231,13 +274,15 @@ def main(argv=None) -> int:
                               allow_test=args.test_registration is not None and not args.deploy, test_registration=args.test_registration,
                               deploy=args.deploy, label_scope=args.label_scope, weighting=args.weighting, first_year_share=fy_share,
                               feature_schema=args.feature_schema, feature_blocks=blocks, cross_stop=args.cross_stop,
-                              teacher_caches=args.teacher_cache, distill_alpha=args.distill_alpha, distill_beta=args.distill_beta,
+                              cross_stop_folds=args.cross_stop_folds, teacher_caches=args.teacher_cache, distill_alpha=args.distill_alpha, distill_beta=args.distill_beta,
                               width=args.width, hidden=args.hidden, direction_film=args.direction_film, future_weight=args.future_weight,
                               game_dropout=args.game_dropout, average_last=args.average_last,
                               head_hidden=args.head_hidden, attention_pool=args.attention_pool, lr_decay=args.lr_decay, train_overtime_tail=args.train_overtime_tail,
                               row_guard=args.row_guard, history_dropout=args.history_dropout, static_branch=args.static_branch,
+                              volume_law=args.shooting_law == "volume", summary_channel=args.summary_channel,
                               history_dropout_scope=args.history_dropout_scope, batch_normalizer=args.batch_normalizer,
-                              backward_reader=args.backward_reader)
+                              backward_reader=args.backward_reader, eb_shooting=args.eb_shooting, linked_law=args.linked_season,
+                              conditional_law=args.conditional_season)
             result = {"saved": str(args.out), "arm": args.arm, "model": args.model, "fold": args.fold, "seed": args.seed,
                       "counts": payload["counts"], "training": {"epochs_run": payload["training"]["epochs_run"],
                                                                  "best_stop_nll": payload["training"]["best_stop_nll"],

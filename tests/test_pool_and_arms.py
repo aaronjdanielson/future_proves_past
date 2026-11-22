@@ -122,6 +122,14 @@ class ShuffleTests(unittest.TestCase):
         self.assertEqual({examples[3].targets, examples[4].targets}, {4, 5})
         self.assertEqual(examples[5].targets, 9)                               # forward example untouched
 
+    def test_ar_shuf_is_ar_with_the_shuffle_and_no_pretraining(self):
+        from fpp.experiments.train import ARMS, PRETRAIN_ARMS, RECON_ARMS, SHUFFLE_ARMS
+        self.assertIn("AR_shuf", ARMS)
+        self.assertIn("AR_shuf", RECON_ARMS)
+        self.assertIn("AR_shuf", SHUFFLE_ARMS)
+        self.assertNotIn("AR_shuf", PRETRAIN_ARMS)                            # D-143: the control for AR, not for C
+        self.assertNotIn("AR", SHUFFLE_ARMS)
+
 
 class OpportunityDecompositionTests(unittest.TestCase):
     def test_total_equals_opportunity_plus_production(self):

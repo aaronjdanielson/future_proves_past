@@ -23,6 +23,7 @@ reports what a model comparison needs:
 """
 from __future__ import annotations
 
+import dataclasses
 import math
 from pathlib import Path
 
@@ -31,6 +32,7 @@ import pandas as pd
 import torch
 
 from ..data.folds import Fold, player_index
+from ..model import conditional_law as CL
 from ..data.manifests import file_sha256, load_manifest, write_manifest
 from ..data.tables import read_tables
 from ..model import features as F
@@ -52,6 +54,18 @@ def source_digests() -> dict:
     return {str(p.relative_to(root.parent)): file_sha256(p) for p in sorted(root.rglob("*.py"))}
 
 
+def makes_shapes_at(params: dict, j: int, attempts):
+    """Beta-binomial shapes of shot type j at the given attempts: the heads' shapes, moved by the volume-aware law when the
+    run has one (D-130). Tensors or arrays in, the same kind out."""
+    al, be = params["makes_alpha"][:, j], params["makes_beta"][:, j]
+    if "makes_gamma" not in params:
+        return al, be
+    from ..model.torch_likelihood import volume_makes
+    t = lambda v: torch.as_tensor(np.asarray(v) if not torch.is_tensor(v) else v, dtype=torch.float64)   # noqa: E731
+    a2, b2 = volume_makes(t(al), t(be), t(attempts), t(params["makes_gamma"][:, j]), t(params["makes_center"][:, j]))
+    return (a2, b2) if torch.is_tensor(al) else (a2.numpy(), b2.numpy())
+
+
 def row_parameters(params: dict, i: int) -> SeasonParameters:
     """SeasonParameters for row i of a per-row parameter dict (for the SciPy reference and sampler)."""
     g = lambda k: float(params[k][i])  # noqa: E731
@@ -59,11 +73,20 @@ def row_parameters(params: dict, i: int) -> SeasonParameters:
         rates=dict(zip(RATE_NAMES, params["rates"][i].tolist())),
         dispersions=dict(zip(RATE_NAMES, params["dispersions"][i].tolist())),
         makes_alpha=dict(zip(MAKE_ATTEMPTS, params["makes_alpha"][i].tolist())),
-        makes_beta=dict(zip(MAKE_ATTEMPTS, params["makes_beta"][i].tolist())))
+        makes_beta=dict(zip(MAKE_ATTEMPTS, params["makes_beta"][i].tolist())),
+        **({"makes_gamma": dict(zip(MAKE_ATTEMPTS, params["makes_gamma"][i].tolist())),
+            "makes_center": dict(zip(MAKE_ATTEMPTS, params["makes_center"][i].tolist()))} if "makes_gamma" in params else {}),
+        **({"rate_gamma": dict(zip(RATE_NAMES, params["rate_gamma"][i].tolist()))} if "rate_gamma" in params else {}))   # D-147
+    link = ({"minutes_link_games": float(params["minutes_link"][i][0]), "minutes_link_starts": float(params["minutes_link"][i][1])}
+            if "minutes_link" in params else {})                                                                       # D-147
+    if "cond_starts" in params:                                                                                        # D-147 amendment
+        link = {"starts_conditional": np.asarray(params["cond_starts"][i], dtype=float).tolist(),
+                "minutes_conditional": np.asarray(params["cond_minutes"][i], dtype=float).tolist()}
+        prod = dataclasses.replace(prod, rates_conditional=dict(zip(RATE_NAMES, np.asarray(params["cond_rates"][i], dtype=float).tolist())))
     return SeasonParameters(participation_probability=g("pi_g"), games_alpha=g("alpha_g"), games_beta=g("beta_g"),
                             starts_alpha=g("alpha_j"), starts_beta=g("beta_j"), overtime_rate_per_game=g("nu"),
                             minutes_alpha=g("alpha_m"), minutes_beta=g("beta_m"), minutes_max_probability=g("pi_m"),
-                            production=prod)
+                            production=prod, **link)
 
 
 def reliability(prob: np.ndarray, outcome: np.ndarray, bins: int = 10) -> dict:
@@ -131,7 +154,8 @@ def component_diagnostics(lik, examples, model, params_all, units, masks, *, bat
             o = lik.log_prob_opportunity(sb_m, params=p)
             m = torch.zeros_like(t)
             for j, (make, attempt) in enumerate(SHOOTING):
-                m = m + beta_binomial_logpmf(sb.counts[:, idx[make]], sb.counts[:, idx[attempt]], p["makes_alpha"][:, j], p["makes_beta"][:, j])
+                al, be = makes_shapes_at(p, j, sb.counts[:, idx[attempt]])
+                m = m + beta_binomial_logpmf(sb.counts[:, idx[make]], sb.counts[:, idx[attempt]], al, be)
             total.append(t); opp.append(o); makes.append(m)
             latent.append(lik.latent_minutes_given_opportunity(sb_m, params=p))
     total, opp, makes, latent = (torch.cat(x).numpy() for x in (total, opp, makes, latent))
@@ -160,7 +184,7 @@ def component_diagnostics(lik, examples, model, params_all, units, masks, *, bat
     rng = np.random.default_rng(0)
     for j, (make, attempt) in enumerate(SHOOTING):
         k, a = counts[:, idx[make]], counts[:, idx[attempt]]
-        alpha, beta = params_all["makes_alpha"][:, j], params_all["makes_beta"][:, j]
+        alpha, beta = (np.asarray(v) for v in makes_shapes_at(params_all, j, a))      # at the realized attempts (D-130)
         q = alpha / (alpha + beta)
         has = a > 0
         pit = np.full(len(k), np.nan)
@@ -355,6 +379,12 @@ def report_run(*, run: Path, tables: Path, compare: Path | None = None, draws: i
     # Per-row parameters and likelihood components.
     PARAM_KEYS = ("pi_g", "alpha_g", "beta_g", "alpha_j", "beta_j", "nu", "alpha_m", "beta_m", "pi_m",
                   "rates", "dispersions", "makes_alpha", "makes_beta")
+    if getattr(model, "architecture", {}).get("volume_law"):                         # D-130
+        PARAM_KEYS += ("makes_gamma", "makes_center")
+    if getattr(model, "architecture", {}).get("linked_law"):                         # D-147
+        PARAM_KEYS += ("minutes_link", "rate_gamma")
+    if getattr(model, "architecture", {}).get("conditional_law"):                    # D-147 amendment
+        PARAM_KEYS += tuple(CL.SHAPES)
     COMP_KEYS = ("total", "participation", "games_given_participation", "starts", "rest")
     params_all = {k: [] for k in PARAM_KEYS}
     comps = {k: [] for k in COMP_KEYS}
@@ -440,8 +470,9 @@ def report_run(*, run: Path, tables: Path, compare: Path | None = None, draws: i
             for group in _batches(other_examples, batch_size, None):
                 p = other_model(F.collate(group))
                 for k in other_params:
-                    other_params[k].append(p[k].detach())
-        other_params = {k: torch.cat(v).numpy() for k, v in other_params.items()}
+                    if k in p:                                   # the comparison model may not carry the volume law (D-130)
+                        other_params[k].append(p[k].detach())
+        other_params = {k: torch.cat(v).numpy() for k, v in other_params.items() if v}
     baseline_paired = _paired(nll_baseline - nll, masks)
     # Paired component differences against the comparison model (compare − this run), per cohort.
     component_paired = None

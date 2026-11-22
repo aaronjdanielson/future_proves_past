@@ -337,6 +337,63 @@ def fit_map(lik, batch, params, correction, z, mask=None, max_iter: int = 200, t
     return phi.detach(), {"evaluations": len(trace), "start": start, "final": final, "grad_norm": float(grad.norm())}
 
 
+# -- K-member ensembles (D-145, 2026-11-20): one correction applied to every member, scored on the equal mixture -----------
+def mixture_log_likelihood(lik, batch, params_list: list, correction: Correction, phi: torch.Tensor, z: torch.Tensor) -> torch.Tensor:
+    """Per-unit log probability [N] of the equal mixture of the members, each member's head parameters corrected by φ."""
+    lp = torch.stack([log_likelihood(lik, batch, p, correction, phi, z) for p in params_list])
+    return torch.logsumexp(lp, dim=0) - math.log(len(params_list))
+
+
+def mixture_negative_log_posterior(lik, batch, params_list, correction, phi, z, mask: torch.Tensor | None = None) -> torch.Tensor:
+    lp = mixture_log_likelihood(lik, batch, params_list, correction, phi, z)
+    if mask is not None:
+        lp = lp[mask]
+    return -(lp.sum() + correction.log_prior(phi))
+
+
+def spread_indices(correction: Correction) -> list:
+    """Positions in φ of the concentration/dispersion log offsets (the spread-only correction, D-145)."""
+    out = []
+    for name in correction.components:
+        span = correction.layout[name]["disp"]
+        if span is not None:
+            out.extend(range(*span))
+    return out
+
+
+def fit_map_mixture(lik, batch, params_list, correction, z, mask=None, max_iter: int = 200, tol: float = 1e-7,
+                    verbose: bool = False, free: list | None = None) -> tuple[torch.Tensor, dict]:
+    """MAP of φ for the equal mixture of K members (L-BFGS, strong Wolfe, from φ = 0), as ``fit_map`` for one fit. With
+    ``free`` only those coordinates of φ are estimated and the rest stay at 0 (e.g. ``spread_indices``)."""
+    idx = torch.as_tensor(list(range(correction.size)) if free is None else list(free), dtype=torch.long)
+    psi = torch.zeros(len(idx), dtype=DTYPE, requires_grad=True)
+
+    def embed(v):
+        phi = torch.zeros(correction.size, dtype=DTYPE)
+        return phi.index_put((idx,), v)
+
+    opt = torch.optim.LBFGS([psi], lr=1.0, max_iter=max_iter, tolerance_grad=tol, tolerance_change=1e-12,
+                            history_size=50, line_search_fn="strong_wolfe")
+    trace = []
+
+    def closure():
+        opt.zero_grad()
+        obj = mixture_negative_log_posterior(lik, batch, params_list, correction, embed(psi), z, mask)
+        obj.backward()
+        trace.append(float(obj.detach()))
+        if verbose and len(trace) % 10 == 1:
+            print(f"  L-BFGS eval {len(trace)}: {trace[-1]:.4f}", flush=True)
+        return obj
+
+    opt.step(closure)
+    with torch.no_grad():
+        final = float(mixture_negative_log_posterior(lik, batch, params_list, correction, embed(psi), z, mask))
+        start = trace[0] if trace else final
+    grad = torch.autograd.grad(mixture_negative_log_posterior(lik, batch, params_list, correction, embed(psi), z, mask), psi)[0]
+    return embed(psi.detach()), {"evaluations": len(trace), "start": start, "final": final, "grad_norm": float(grad.norm()),
+                                 "free_parameters": int(len(idx))}
+
+
 def laplace_covariance(lik, batch, params, correction, phi_map, z, mask=None, jitter: float = 1e-8, method: str = "fd",
                        step: float = 1e-4, verbose: bool = False) -> tuple[torch.Tensor, dict]:
     """Inverse Hessian of the negative log posterior at the MAP, made positive definite if needed. ``method="fd"`` takes

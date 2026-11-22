@@ -31,10 +31,11 @@ import numpy as np
 import torch
 from torch import nn
 
-from .distributions import SeasonParameters
+from . import conditional_law as CL
+from .distributions import MINUTES_LINK_CENTER, MINUTES_SHAPE_FLOOR, SeasonParameters
 from .likelihood import SeasonOutcome
 from .observation import NumericalAccuracy, OnceRoundedMinutesKernel, poisson_log_tail_upper_bound
-from .production import COUNT_NAMES, MAKE_ATTEMPTS, RATE_NAMES, ProductionParameters
+from .production import COUNT_NAMES, MAKE_ATTEMPTS, RATE_NAMES, RATE_SHARE_CENTER, ProductionParameters
 
 DTYPE = torch.float64
 NEG_INF = -math.inf
@@ -296,6 +297,33 @@ PARAMETER_SHAPES = {"pi_g": (), "alpha_g": (), "beta_g": (), "alpha_j": (), "bet
                     "makes_beta": (len(MAKE_ATTEMPTS),)}
 
 
+OPTIONAL_PARAMETER_SHAPES = {"makes_gamma": (len(MAKE_ATTEMPTS),), "makes_center": (len(MAKE_ATTEMPTS),),   # D-130: present only under the volume-aware law
+                             "minutes_link": (2,), "rate_gamma": (len(RATE_NAMES),),                     # D-147: present only under the linked season law
+                             **CL.SHAPES}                                                                # D-147 amendment: only under the conditional law
+
+
+def volume_makes(alpha: torch.Tensor, beta: torch.Tensor, attempts: torch.Tensor, gamma: torch.Tensor, center: torch.Tensor):
+    """Beta-binomial shapes at the realized attempts under the volume-aware law (D-130); the tensor form of
+    production.volume_shapes. All arguments broadcast; the concentration alpha + beta is unchanged."""
+    q = torch.sigmoid(alpha.log() - beta.log() + gamma * (torch.log1p(attempts) - center)).clamp(1e-9, 1.0 - 1e-9)
+    kappa = alpha + beta
+    return q * kappa, (1.0 - q) * kappa
+
+
+def linked_minutes_shapes(alpha: torch.Tensor, beta: torch.Tensor, games: torch.Tensor, starts: torch.Tensor,
+                          schedule: torch.Tensor, link: torch.Tensor):
+    """D-147: Beta shapes of the minutes share given appearances, starts and schedule, the tensor form of
+    distributions.linked_minutes_shapes. ``link`` [B, 2] holds (b_g, b_j); the concentration alpha + beta is kept and
+    each shape keeps the floor."""
+    g, j, s = games.to(DTYPE), starts.to(DTYPE), schedule.to(DTYPE)
+    zg = torch.log(g + 0.5) - torch.log((s - g).clamp(min=0) + 0.5)
+    zj = torch.log(j + 0.5) - torch.log((g - j).clamp(min=0) + 0.5)
+    shift = link[:, 0] * (zg - MINUTES_LINK_CENTER[0]) + link[:, 1] * (zj - MINUTES_LINK_CENTER[1])
+    q = torch.sigmoid(alpha.log() - beta.log() + shift).clamp(1e-9, 1.0 - 1e-9)
+    kappa = alpha + beta
+    return (q * kappa).clamp(min=MINUTES_SHAPE_FLOOR), ((1.0 - q) * kappa).clamp(min=MINUTES_SHAPE_FLOOR)
+
+
 def expand_parameters(c: dict, B: int) -> dict:
     """Give every parameter a leading batch dimension: [B] for scalars, [B, n] for vectors.
 
@@ -304,7 +332,15 @@ def expand_parameters(c: dict, B: int) -> dict:
     yield per-row tensors that pass through after a shape check.
     """
     out = {}
-    for name, tail in PARAMETER_SHAPES.items():
+    shapes = {**PARAMETER_SHAPES, **{k: v for k, v in OPTIONAL_PARAMETER_SHAPES.items() if k in c}}
+    if ("makes_gamma" in c) != ("makes_center" in c):
+        raise ValueError("makes_gamma and makes_center must be given together (volume-aware makes law)")
+    present = [k in c for k in CL.SHAPES]
+    if any(present) and not all(present):
+        raise ValueError(f"the conditional season law needs all of {tuple(CL.SHAPES)}")
+    if all(present) and ("minutes_link" in c or "rate_gamma" in c):
+        raise ValueError("the linked (D-147 09:30) and conditional season laws are exclusive")
+    for name, tail in shapes.items():
         v = torch.as_tensor(c[name], dtype=DTYPE)
         if v.dim() == len(tail):
             v = v.expand(B, *tail) if tail else v.expand(B)
@@ -358,6 +394,11 @@ class DifferentiableSeasonLikelihood:
     def _production_logpmf(self, counts, m, games, c):
         return self._production_logpmf_vectorized(counts, m, games, c) if self.vectorized else self._production_logpmf_loop(counts, m, games, c)
 
+    def _rate_log_share(self, m, games):
+        """D-147: log(M*/(L·G)) − ln 0.4 at latent minutes m [B, K], the linked law's rate covariate."""
+        share = m / (self.regulation() * games.to(DTYPE).clamp(min=1.0)[:, None])
+        return torch.log(share.clamp(min=1e-12)) - RATE_SHARE_CENTER
+
     def _production_logpmf_vectorized(self, counts, m, games, c):
         """The same sum as the loop below with one negative-binomial call for the nine untruncated count types."""
         exposure = m / self.regulation()                                    # [B, K]
@@ -365,13 +406,25 @@ class DifferentiableSeasonLikelihood:
         total = torch.zeros_like(m)
         for name, attempt in MAKE_ATTEMPTS.items():                         # makes do not depend on the latent minutes
             i = self._make_index[name]
-            total = total + beta_binomial_logpmf(kf[:, self._count_index[name], None], kf[:, self._count_index[attempt], None],
-                                                 c["makes_alpha"][:, i, None], c["makes_beta"][:, i, None])
+            att = kf[:, self._count_index[attempt], None]
+            al, be = c["makes_alpha"][:, i, None], c["makes_beta"][:, i, None]
+            if "makes_gamma" in c:                                          # D-130: accuracy moves with the realized attempts
+                al, be = volume_makes(al, be, att, c["makes_gamma"][:, i, None], c["makes_center"][:, i, None])
+            total = total + beta_binomial_logpmf(kf[:, self._count_index[name], None], att, al, be)
         k = kf[:, self._nb_cols][:, None, :]                                # [B, 1, R]
         rates, disps = c["rates"][:, self._nb_rates][:, None, :], c["dispersions"][:, self._nb_rates][:, None, :]
-        total = total + negative_binomial_logpmf(k, exposure[:, :, None] * rates, disps).sum(dim=-1)
         i = self._rate_index["PF"]
-        return total + truncated_negative_binomial_logpmf(kf[:, self._count_index["PF"], None], exposure * c["rates"][:, i, None],
+        pf_rate = c["rates"][:, i, None]
+        if "rate_gamma" in c:                                               # D-147: rates move with minutes per game
+            ls = self._rate_log_share(m, games)                             # [B, K]
+            rates = rates * torch.exp(c["rate_gamma"][:, self._nb_rates][:, None, :] * ls[:, :, None])
+            pf_rate = pf_rate * torch.exp(c["rate_gamma"][:, i, None] * ls)
+        if "cond_rates" in c:                                               # D-147 amendment: the conditional law
+            shift = CL.rate_shift_t(m, games, c["cond_rates"], self.regulation())     # [B, K, R]
+            rates = rates * torch.exp(shift[:, :, self._nb_rates])
+            pf_rate = pf_rate * torch.exp(shift[:, :, i])
+        total = total + negative_binomial_logpmf(k, exposure[:, :, None] * rates, disps).sum(dim=-1)
+        return total + truncated_negative_binomial_logpmf(kf[:, self._count_index["PF"], None], exposure * pf_rate,
                                                           c["dispersions"][:, i, None], self.foul_limit_per_game * games, fast=True)
 
     def _production_logpmf_loop(self, counts, m, games, c):
@@ -379,19 +432,28 @@ class DifferentiableSeasonLikelihood:
         total = torch.zeros_like(m)
         rate_index = {name: i for i, name in enumerate(RATE_NAMES)}
         make_index = {name: i for i, name in enumerate(MAKE_ATTEMPTS)}
+        ls = self._rate_log_share(m, games) if "rate_gamma" in c else None   # D-147
+        cs = CL.rate_shift_t(m, games, c["cond_rates"], self.regulation()) if "cond_rates" in c else None   # D-147 amendment
         for j, name in enumerate(COUNT_NAMES):
             k = counts[:, j].to(DTYPE)[:, None]
             if name in MAKE_ATTEMPTS:
                 attempts = counts[:, COUNT_NAMES.index(MAKE_ATTEMPTS[name])].to(DTYPE)[:, None]
                 i = make_index[name]
-                total = total + beta_binomial_logpmf(k, attempts, c["makes_alpha"][:, i, None], c["makes_beta"][:, i, None])
+                al, be = c["makes_alpha"][:, i, None], c["makes_beta"][:, i, None]
+                if "makes_gamma" in c:
+                    al, be = volume_makes(al, be, attempts, c["makes_gamma"][:, i, None], c["makes_center"][:, i, None])
+                total = total + beta_binomial_logpmf(k, attempts, al, be)
             elif name == "PF":
                 i = rate_index[name]
                 cap = self.foul_limit_per_game * games
-                total = total + truncated_negative_binomial_logpmf(k, exposure * c["rates"][:, i, None], c["dispersions"][:, i, None], cap)
+                rate = c["rates"][:, i, None] if ls is None else c["rates"][:, i, None] * torch.exp(c["rate_gamma"][:, i, None] * ls)
+                rate = rate if cs is None else rate * torch.exp(cs[:, :, i])
+                total = total + truncated_negative_binomial_logpmf(k, exposure * rate, c["dispersions"][:, i, None], cap)
             else:
                 i = rate_index[name]
-                total = total + negative_binomial_logpmf(k, exposure * c["rates"][:, i, None], c["dispersions"][:, i, None])
+                rate = c["rates"][:, i, None] if ls is None else c["rates"][:, i, None] * torch.exp(c["rate_gamma"][:, i, None] * ls)
+                rate = rate if cs is None else rate * torch.exp(cs[:, :, i])
+                total = total + negative_binomial_logpmf(k, exposure * rate, c["dispersions"][:, i, None])
         return total
 
     def regulation(self):
@@ -555,6 +617,7 @@ class DifferentiableSeasonLikelihood:
         total, _ = self.log_prob(batch, params=params)
         B = len(batch)
         c = expand_parameters(self.model.constrained() if params is None else params, B)
+        c = CL.conditional_shapes_t(c, batch.games, batch.starts, batch.schedule)   # D-147 amendment: the starts term as in log_prob
         positive = batch.games > 0
         games = _finite_log(hurdle_beta_binomial_logpmf(batch.games, batch.schedule, c["pi_g"], c["alpha_g"], c["beta_g"]))
         participation = torch.where(positive, torch.log(c["pi_g"]), torch.log1p(-c["pi_g"]))
@@ -617,6 +680,12 @@ class DifferentiableSeasonLikelihood:
         # substitute (a zero-game row): an impossible count would make a whole quadrature row -inf, and the
         # backward of logsumexp over such a row is NaN even when the loss excludes it (D-037).
         batch = _safe_batch(batch, valid)
+        if "minutes_link" in c:     # D-147: the minutes share's mean moves with the observed appearances and starts
+            c = dict(c)
+            c["alpha_m"], c["beta_m"] = linked_minutes_shapes(c["alpha_m"], c["beta_m"], batch.games, batch.starts,
+                                                              batch.schedule, c["minutes_link"])
+        # D-147 amendment: starts and the minutes share at the observed appearances, starts and schedule (no-op when off)
+        c = CL.conditional_shapes_t(c, batch.games, batch.starts, batch.schedule)
         games_log = hurdle_beta_binomial_logpmf(batch.games, batch.schedule, c["pi_g"], c["alpha_g"], c["beta_g"])
         starts_log = beta_binomial_logpmf(batch.starts, batch.games, c["alpha_j"], c["beta_j"])
         positive = batch.games > 0

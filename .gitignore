@@ -26,9 +26,12 @@ technical_paper/*.aux
 technical_paper/*.log
 technical_paper/*.out
 technical_paper/*.synctex.gz
-technical_paper/international_ncaa_translation_revision7
+technical_paper/versions/international_ncaa_translation_revision7
 technical_paper/
 data/snapshots/
 abstract/
 .DS_Store
 conference_paper/
+
+# PDFs of papers supplied for reading (copyrighted; never commit)
+literature/

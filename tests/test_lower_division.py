@@ -142,7 +142,7 @@ class LowerDivBlock(unittest.TestCase):
         self.assertEqual(s.blocks, F.V9_DEFAULT_BLOCKS + ("lower_div",))
         self.assertEqual(len(s.continuous), len(base.continuous))                  # no game fields
         self.assertEqual(len(s.static_continuous), len(base.static_continuous) + 14)
-        self.assertEqual([c for _, c, _ in s.static_continuous[-14:]], A.LOWER_DIV_COLUMNS)
+        self.assertEqual([c for _, c, _ in s.static_continuous[-14:]], A.LOWER_DIV_COLUMNS[:14])   # D-133 fields go to ld_shooting
         self.assertNotIn("lower_div", base.blocks)                                  # opt-in
         units = A.attach_lower_division(pd.DataFrame({"player_id": [10, 13], "season": [2021, 2021],
                                                       "first_year": [True, True]}),
@@ -156,3 +156,31 @@ class LowerDivBlock(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class LowerDivisionShooting(unittest.TestCase):
+    """D-133: the last line's three-point and free-throw record, percentages shrunk toward fixed rates."""
+
+    def test_shrunk_percentages_and_attempts(self):
+        lines = pd.DataFrame([{**{c: 0 for c in A.LOWER_DIV_COUNTS}, "player_id": 7, "season": 2021, "GP": 30, "MIN": 800,
+                               "FGA": 300, "FG3M": 40, "FG3A": 100, "FTM": 60, "FTA": 80, "PTS": 400},
+                              {**{c: 0 for c in A.LOWER_DIV_COUNTS}, "player_id": 8, "season": 2021, "GP": 3, "MIN": 20,
+                               "FGA": 10, "FG3M": 3, "FG3A": 5, "FTM": 1, "FTA": 2, "PTS": 10}])
+        units = pd.DataFrame({"player_id": [7, 8, 9], "season": [2022, 2022, 2022], "first_year": [True, True, True]})
+        out = A.attach_lower_division(units, lines).set_index("player_id")
+        n3, r3 = A.LD_SHRINK["fg3"]; nf, rf = A.LD_SHRINK["ft"]
+        self.assertAlmostEqual(out.loc[7, "ld_fg3_pct"], (40 + n3 * r3) / (100 + n3))
+        self.assertAlmostEqual(out.loc[7, "ld_ft_pct"], (60 + nf * rf) / (80 + nf))
+        self.assertEqual(out.loc[7, "ld_fg3a"], 100.0); self.assertEqual(out.loc[7, "ld_fta"], 80.0)
+        for c in ("ld_fg3a", "ld_fg3_pct", "ld_fta", "ld_ft_pct"):
+            self.assertTrue(np.isnan(out.loc[8, c]), c)          # under 40 minutes: not rated
+            self.assertTrue(np.isnan(out.loc[9, c]), c)          # no line
+        self.assertEqual(out.loc[8, "ld_gp"], 3.0)               # the unrated line still gives games
+
+    def test_block_reads_the_new_fields_only_when_asked(self):
+        from fpp.model import features as F
+        plain = F.feature_schema("v10", ["prior_league", "destination", "on3", "lower_div"])
+        both = F.feature_schema("v10", ["prior_league", "destination", "on3", "lower_div", "ld_shooting"])
+        self.assertNotIn("ld_fg3_pct", plain.static_names)
+        self.assertEqual(both.static_names[-4:], ["ld_fg3a_log", "ld_fg3_pct", "ld_fta_log", "ld_ft_pct"])
+        self.assertEqual(both.static_names[:-4], plain.static_names)

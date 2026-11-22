@@ -9,14 +9,38 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from functools import lru_cache
-from math import isfinite, log, log1p
+from math import exp, isfinite, log, log1p
 from typing import TYPE_CHECKING, Mapping
 
 import numpy as np
 from scipy.special import betaln, gammaln, logsumexp, xlogy
 
+from . import conditional_law as CL
+
 if TYPE_CHECKING:
     from .production import ProductionParameters
+
+# D-147: the linked season law. The minutes share's mean moves on the logit scale with the season's appearance and start
+# fractions, centred at these fractions; zero links are the earlier law exactly. Shifted shapes keep the registered floor
+# of the minutes heads (tower.PARAMETER_FLOORS["alpha_m"] and ["beta_m"]), where the quadrature was validated.
+MINUTES_LINK_CENTER = (log(0.7) - log(0.3), log(0.25) - log(0.75))     # logit 0.7 (appearances), logit 0.25 (starts)
+MINUTES_SHAPE_FLOOR = 0.25
+
+
+def linked_minutes_shapes(alpha: float, beta: float, games: int, starts: int, schedule: int,
+                          link_games: float, link_starts: float) -> tuple[float, float]:
+    """D-147: Beta shapes of the minutes share given appearances G, starts J and schedule S. The mean alpha/(alpha+beta)
+    moves on the logit scale by link_games*(logit((G+1/2)/(S+1)) - logit 0.7) + link_starts*(logit((J+1/2)/(G+1))
+    - logit 0.25); the concentration alpha+beta is kept and each shape keeps the floor. Zero links return the inputs."""
+    if link_games == 0.0 and link_starts == 0.0:
+        return alpha, beta
+    zg = log(games + 0.5) - log(schedule - games + 0.5)
+    zj = log(starts + 0.5) - log(games - starts + 0.5)
+    z = log(alpha) - log(beta) + link_games * (zg - MINUTES_LINK_CENTER[0]) + link_starts * (zj - MINUTES_LINK_CENTER[1])
+    q = 1.0 / (1.0 + exp(-z)) if z > -700 else 0.0
+    q = min(max(q, 1e-9), 1.0 - 1e-9)
+    kappa = alpha + beta
+    return max(q * kappa, MINUTES_SHAPE_FLOOR), max((1.0 - q) * kappa, MINUTES_SHAPE_FLOOR)
 
 
 def _positive(value: float, name: str) -> None:
@@ -212,6 +236,13 @@ class SeasonParameters:
     regulation_minutes: float = 40.0
     overtime_minutes: float = 5.0
     production: ProductionParameters = field(default_factory=_default_production)
+    # D-147: the linked season law's two minutes links (zero, the default, is the earlier law exactly)
+    minutes_link_games: float = 0.0
+    minutes_link_starts: float = 0.0
+    # D-147 amendment: the conditional season law's coefficients, rows (logit mean, log concentration); None (the default)
+    # is the earlier law exactly. See conditional_law.py.
+    starts_conditional: tuple | None = None      # 2 x CL.STARTS_FEATURES
+    minutes_conditional: tuple | None = None     # 2 x CL.MINUTES_FEATURES
 
     def __post_init__(self) -> None:
         from .production import ProductionParameters
@@ -222,6 +253,46 @@ class SeasonParameters:
         _nonnegative(self.overtime_rate_per_game, "overtime_rate_per_game")
         if not isinstance(self.production, ProductionParameters):
             raise TypeError("production must be ProductionParameters")
+        for name in ("minutes_link_games", "minutes_link_starts"):
+            if not isfinite(float(getattr(self, name))):
+                raise ValueError(f"{name} must be finite")
+        object.__setattr__(self, "starts_conditional",
+                           CL.check_coefficients(self.starts_conditional, CL.SHAPES["cond_starts"], "starts_conditional"))
+        object.__setattr__(self, "minutes_conditional",
+                           CL.check_coefficients(self.minutes_conditional, CL.SHAPES["cond_minutes"], "minutes_conditional"))
+        if (self.starts_conditional is None) != (self.minutes_conditional is None):
+            raise ValueError("the conditional season law needs both the starts and the minutes coefficients")
+        if self.minutes_linked and self.minutes_conditional is not None:
+            raise ValueError("the linked (D-147 09:30) and conditional season laws are exclusive")
+
+    @property
+    def minutes_linked(self) -> bool:
+        return self.minutes_link_games != 0.0 or self.minutes_link_starts != 0.0
+
+    def starts_shapes(self, games: int, schedule: int | None) -> tuple[float, float]:
+        """Beta-binomial shapes of starts given this season's appearances and schedule (D-147 amendment); without the
+        conditional law, the heads' shapes whatever the arguments."""
+        if self.starts_conditional is None:
+            return self.starts_alpha, self.starts_beta
+        if schedule is None:
+            raise ValueError("the conditional season law needs the season's schedule")
+        f = CL.starts_features(games, schedule)
+        return CL.shifted_shapes(self.starts_alpha, self.starts_beta, CL.shift(self.starts_conditional[0], f),
+                                 CL.shift(self.starts_conditional[1], f), CL.STARTS_SHAPE_FLOOR)
+
+    def minutes_shapes(self, games: int, starts: int | None, schedule: int | None) -> tuple[float, float]:
+        """Beta shapes of the minutes share for this season's appearances, starts and schedule (D-147 and its amendment);
+        without either law, the heads' shapes whatever the arguments."""
+        if not self.minutes_linked and self.minutes_conditional is None:
+            return self.minutes_alpha, self.minutes_beta
+        if starts is None or schedule is None:
+            raise ValueError("the linked and conditional season laws need the season's starts and schedule")
+        if self.minutes_conditional is not None:
+            f = CL.minutes_features(games, starts, schedule)
+            return CL.shifted_shapes(self.minutes_alpha, self.minutes_beta, CL.shift(self.minutes_conditional[0], f),
+                                     CL.shift(self.minutes_conditional[1], f), CL.MINUTES_SHAPE_FLOOR)
+        return linked_minutes_shapes(self.minutes_alpha, self.minutes_beta, games, starts, schedule,
+                                     self.minutes_link_games, self.minutes_link_starts)
 
 
 def available_minutes(games: int, overtime: int, params: SeasonParameters) -> float:
@@ -234,9 +305,10 @@ def available_minutes(games: int, overtime: int, params: SeasonParameters) -> fl
 
 def latent_minutes_log_prob(
     minutes: float, games: int, overtime: int, params: SeasonParameters,
-    *, at_maximum: bool = False,
+    *, at_maximum: bool = False, starts: int | None = None, schedule: int | None = None,
 ) -> float:
-    """Mixed-measure score with an explicitly identified upper-endpoint atom."""
+    """Mixed-measure score with an explicitly identified upper-endpoint atom. ``starts`` and ``schedule`` are needed
+    only under the linked season law (D-147)."""
     maximum = available_minutes(games, overtime, params)
     if not isfinite(minutes):
         return -np.inf
@@ -249,36 +321,42 @@ def latent_minutes_log_prob(
     if not 0 < minutes < maximum or params.minutes_max_probability == 1:
         return -np.inf
     fraction = minutes / maximum
+    alpha, beta = params.minutes_shapes(games, starts, schedule)
     return float(
         log1p(-params.minutes_max_probability)
-        + xlogy(params.minutes_alpha - 1, fraction)
-        + xlogy(params.minutes_beta - 1, 1 - fraction)
-        - betaln(params.minutes_alpha, params.minutes_beta) - log(maximum)
+        + xlogy(alpha - 1, fraction)
+        + xlogy(beta - 1, 1 - fraction)
+        - betaln(alpha, beta) - log(maximum)
     )
 
 
 def latent_minutes_sample(
-    games: int, overtime: int, params: SeasonParameters, rng: np.random.Generator
+    games: int, overtime: int, params: SeasonParameters, rng: np.random.Generator,
+    starts: int | None = None, schedule: int | None = None,
 ) -> tuple[float, bool]:
-    """Draw once, failing if the continuous value is not representable.
+    """Draw once; one beta draw per call, never redrawn.
 
-    This float64 reference supports sampling only when the sampled continuous
-    minute value can be represented strictly between zero and its maximum.
-    Endpoint-heavy beta shapes can violate that condition. A boundary-rounded
-    continuous draw raises ``FloatingPointError``; retrying or clamping would
-    change the requested probability distribution.
+    Endpoint-heavy beta shapes (shapes near the 0.25 floor) put real mass within
+    float resolution of 0 or 1, so a float64 draw can round onto an endpoint
+    (about once in 10^4 draws at shapes (0.25, 0.25)). Such a draw is kept at the
+    nearest representable value strictly inside the support: nothing is discarded
+    or redrawn, so accepted draws are not biased, and the value moves by less than
+    one unit in the last place. Every draw that was already interior is unchanged.
+    (Until 2026-11-21 the sampler stopped with ``FloatingPointError`` here; the D-147
+    amendment review found the conditional law reaches the floor more often.) A
+    non-finite draw still raises ``FloatingPointError``.
     """
     maximum = available_minutes(games, overtime, params)
     if games == 0:
         return 0.0, False
     if rng.random() < params.minutes_max_probability:
         return maximum, True
-    minutes = maximum * float(rng.beta(params.minutes_alpha, params.minutes_beta))
+    alpha, beta = params.minutes_shapes(games, starts, schedule)
+    minutes = maximum * float(rng.beta(alpha, beta))
+    if not isfinite(minutes):
+        raise FloatingPointError("continuous beta minute draw is not finite")
     if not 0 < minutes < maximum:
-        raise FloatingPointError(
-            "continuous beta minute draw is not representable strictly inside "
-            "the support; sampling stopped without resampling or clamping"
-        )
+        minutes = float(np.nextafter(maximum, 0.0)) if minutes >= maximum else float(np.nextafter(0.0, 1.0))
     return minutes, False
 
 
@@ -295,9 +373,9 @@ class LatentSeasonOutcome:
 def sample_latent_season(schedule: int, params: SeasonParameters, rng: np.random.Generator) -> LatentSeasonOutcome:
     from . import production
     games = hurdle_beta_binomial_sample(schedule, params.participation_probability, params.games_alpha, params.games_beta, rng)
-    starts = beta_binomial_sample(games, params.starts_alpha, params.starts_beta, rng)
+    starts = beta_binomial_sample(games, *params.starts_shapes(games, schedule), rng)
     overtime = poisson_sample(games * params.overtime_rate_per_game, rng)
-    minutes, at_maximum = latent_minutes_sample(games, overtime, params, rng)
+    minutes, at_maximum = latent_minutes_sample(games, overtime, params, rng, starts=starts, schedule=schedule)
     counts = production.sample(minutes, games, params.production, rng, regulation_minutes=params.regulation_minutes)
     return LatentSeasonOutcome(games, starts, overtime, minutes, at_maximum, counts)
 
@@ -311,8 +389,9 @@ def latent_season_log_prob(outcome: LatentSeasonOutcome, schedule: int, params: 
         return -np.inf
     return float(
         game_score
-        + beta_binomial_log_prob(outcome.starts, outcome.games, params.starts_alpha, params.starts_beta)
+        + beta_binomial_log_prob(outcome.starts, outcome.games, *params.starts_shapes(outcome.games, schedule))
         + poisson_log_prob(outcome.overtime, outcome.games * params.overtime_rate_per_game)
-        + latent_minutes_log_prob(outcome.latent_minutes, outcome.games, outcome.overtime, params, at_maximum=outcome.minutes_at_maximum)
+        + latent_minutes_log_prob(outcome.latent_minutes, outcome.games, outcome.overtime, params, at_maximum=outcome.minutes_at_maximum,
+                                  starts=outcome.starts, schedule=schedule)
         + production.log_prob(outcome.counts, outcome.latent_minutes, outcome.games, params.production, regulation_minutes=params.regulation_minutes)
     )

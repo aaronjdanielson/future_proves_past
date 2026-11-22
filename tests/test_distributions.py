@@ -124,7 +124,7 @@ class LatentMinutesTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             d.available_minutes(0, 1, params)
 
-    def test_boundary_rounded_continuous_draw_fails_without_retry(self):
+    def test_boundary_rounded_continuous_draw_is_kept_at_the_nearest_interior_value_without_retry(self):
         class EndpointGenerator:
             def __init__(self, value):
                 self.value = value
@@ -138,21 +138,26 @@ class LatentMinutesTests(unittest.TestCase):
                 return self.value
 
         params = d.SeasonParameters(minutes_max_probability=0)
-        for value in (0.0, 1.0):
+        for value, expected in ((0.0, np.nextafter(0.0, 1.0)), (1.0, np.nextafter(80.0, 0.0))):
             rng = EndpointGenerator(value)
-            with self.assertRaisesRegex(FloatingPointError, "without resampling or clamping"):
-                d.latent_minutes_sample(2, 0, params, rng)
-            self.assertEqual(rng.beta_calls, 1)
+            minutes, at_maximum = d.latent_minutes_sample(2, 0, params, rng)
+            self.assertEqual(minutes, expected)              # the nearest representable interior value
+            self.assertTrue(0 < minutes < 80.0 and not at_maximum)
+            self.assertEqual(rng.beta_calls, 1)              # never redrawn
+        with self.assertRaises(FloatingPointError):          # a non-finite draw still stops the sampler
+            d.latent_minutes_sample(2, 0, params, EndpointGenerator(float("nan")))
 
-    def test_endpoint_heavy_beta_fails_explicitly_on_unrepresentable_draw(self):
+    def test_endpoint_heavy_beta_keeps_an_unrepresentable_draw_inside_the_support(self):
         params = d.SeasonParameters(minutes_alpha=0.1, minutes_beta=0.01, minutes_max_probability=0)
         rng = np.random.default_rng(42)
-        d.latent_minutes_sample(2, 0, params, rng)
-        d.latent_minutes_sample(2, 0, params, rng)
-        # The third float64 beta draw is exactly 1 for this fixed seed. It
-        # must fail, rather than being discarded and biasing accepted draws.
-        with self.assertRaises(FloatingPointError):
-            d.latent_minutes_sample(2, 0, params, rng)
+        first = d.latent_minutes_sample(2, 0, params, rng)
+        second = d.latent_minutes_sample(2, 0, params, rng)
+        # The third float64 beta draw is exactly 1 for this fixed seed. It is kept
+        # (not discarded, which would bias accepted draws) one ulp below the maximum.
+        third, at_maximum = d.latent_minutes_sample(2, 0, params, rng)
+        self.assertEqual(third, np.nextafter(80.0, 0.0))
+        self.assertFalse(at_maximum)
+        self.assertTrue(0 < first[0] < 80.0 and 0 < second[0] < 80.0)
 
 
 class ProductionAndSeasonTests(unittest.TestCase):

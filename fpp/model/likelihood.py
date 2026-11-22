@@ -105,14 +105,15 @@ class SeasonModel:
         if outcome.games == 0 or games_log == -math.inf:
             return LikelihoodResult(games_log, None)
         starts_log = beta_binomial_log_prob(outcome.starts, outcome.games,
-                                            p.starts_alpha, p.starts_beta)
+                                            *p.starts_shapes(outcome.games, schedule))   # D-147 amendment (the heads' shapes when off)
 
         def production_at(latent_minutes):
             return production.log_prob(outcome.counts, latent_minutes, outcome.games,
                                        p.production, regulation_minutes=p.regulation_minutes)
 
+        minutes_alpha, minutes_beta = p.minutes_shapes(outcome.games, outcome.starts, schedule)   # D-147 (the heads' shapes when unlinked)
         observed = marginalize_overtime(outcome.recorded_minutes, outcome.games,
-                                         p.minutes_alpha, p.minutes_beta,
+                                         minutes_alpha, minutes_beta,
                                          p.minutes_max_probability, p.overtime_rate_per_game,
                                          self.kernel, production_at,
                                          p.regulation_minutes, p.overtime_minutes,

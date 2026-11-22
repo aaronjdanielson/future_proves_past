@@ -1,12 +1,13 @@
-"""Read-only access to the upstream stores that feed the training tables.
+"""Read-only access to the legacy stores behind the tables up to v19, through frozen copies only.
 
-Four SQLite files supply everything (D-023): ``roster.db`` (rosters, NCAA
-game logs and team boxscores, bios, recruiting ranks, NCAA team ratings),
-``kenpom/intl.db`` (dated international club and youth games with the
-league catalog), ``kenpom/national.db`` (dated national-team tournaments),
-and ``ncaa_roster_prediction/events.db`` (dated HS showcase games). The
-international team-rating outputs are a fifth, optional store. Every
-connection is opened ``mode=ro`` with ``query_only``; nothing here writes.
+The tables up to v19 were built from SQLite files in the sibling projects (D-023): ``roster.db`` (rosters, NCAA game logs
+and team boxscores, bios, recruiting ranks, NCAA team ratings), ``kenpom/intl.db`` (dated international club and youth
+games with the league catalog), ``kenpom/national.db`` (dated national-team tournaments), and
+``ncaa_roster_prediction/events.db`` (dated HS showcase games), plus optional rating and RAPM stores. Since D-135 and the
+ecosystem rule of 2026-11-18 (portal_pivot_db is the source of truth for every model), new builds read the hub through
+``fpp.data.portal_stores.PortalStores``. This class remains so the archived builds stay reproducible: it defaults to the
+frozen copies in ``cache/snapshots/stores_v19`` and refuses any path inside a sibling project, so nothing in fpp reads
+the sibling databases live. Every connection is opened ``mode=ro`` with ``query_only``; nothing here writes.
 """
 from __future__ import annotations
 
@@ -20,17 +21,33 @@ import numpy as np
 import pandas as pd
 
 HOME = Path.home()
+REPO = Path(__file__).resolve().parents[2]
+FROZEN_STORES = REPO / "cache/snapshots/stores_v19"           # copies of the sibling stores behind tables v19 (digests.json)
 DEFAULT_PATHS = {
-    "roster": HOME / "Dropbox/ncaa_roster_prediction/roster.db",
-    "intl": HOME / "Dropbox/kenpom/intl.db",
-    "national": HOME / "Dropbox/kenpom/national.db",
-    "events": HOME / "Dropbox/ncaa_roster_prediction/events.db",
-    "intl_ratings": HOME / "Dropbox/kenpom/output/intl_team_ratings.db",
-    "intl_rapm_rolling": HOME / "Dropbox/intl_approx_rapm/data/intl_rapm_rolling.db",     # D-065: dated RAPM snapshots
-    "intl_rapm": HOME / "Dropbox/intl_approx_rapm/data/intl_rapm.db",                     # D-100: per-league-season calibration shifts
-    "portal_ncaa": HOME / "Dropbox/portal_pivot_db/db/ncaa.db",                           # D-101: RealGM lower-division season lines
+    "roster": FROZEN_STORES / "roster.db",
+    "intl": FROZEN_STORES / "intl.db",
+    "national": FROZEN_STORES / "national.db",
+    "events": FROZEN_STORES / "events.db",
+    "intl_ratings": FROZEN_STORES / "intl_ratings.db",
+    "intl_rapm_rolling": FROZEN_STORES / "intl_rapm_rolling.db",     # D-065: dated RAPM snapshots
+    "intl_rapm": FROZEN_STORES / "intl_rapm.db",                     # D-100: per-league-season calibration shifts
+    "portal_ncaa": FROZEN_STORES / "portal_ncaa.db",                 # D-101: RealGM lower-division season lines
 }
 OPTIONAL_STORES = ("intl_ratings", "intl_rapm_rolling", "intl_rapm", "portal_ncaa")
+# Ecosystem rule, 2026-11-18: fpp never opens a sibling project's databases live; the hub (portal_pivot_db) or a frozen
+# copy of it, or the frozen legacy copies above, are the only sources.
+LIVE_SIBLING_ROOTS = tuple(HOME / "Dropbox" / name for name in
+                           ("kenpom", "ncaa_roster_prediction", "intl_approx_rapm", "ncaa_player_prediction", "ncaa_rapm"))
+
+
+def refuse_live_sibling(path) -> Path:
+    """``path`` resolved, or an error if it lies inside a sibling project (read the hub or a frozen copy instead)."""
+    p = Path(path).expanduser().resolve()
+    for root in LIVE_SIBLING_ROOTS:
+        if p == root.resolve() or root.resolve() in p.parents:
+            raise PermissionError(f"{p} is inside the sibling project {root.name}; since 2026-11-18 fpp reads portal_pivot_db "
+                                  f"(PortalStores) or a frozen copy (cache/snapshots), never a sibling's databases live")
+    return p
 
 BOX_COLUMNS_NCAA = ["fg2a", "fg2m", "fg3a", "fg3m", "fta", "ftm", "orb", "drb", "ast", "stl", "blk", "tov", "pf"]
 TEAM_TOTALS = ["FGA", "FTA", "TOV", "AST", "REB", "POSS"]                                  # D-065 usage block
@@ -80,6 +97,7 @@ class Stores:
 
     def __post_init__(self):
         for name, path in self.paths.items():
+            refuse_live_sibling(path)
             if name not in OPTIONAL_STORES and not Path(path).is_file():
                 raise FileNotFoundError(f"Missing upstream store {name!r}: {path}")
 
@@ -217,6 +235,24 @@ class Stores:
             return None
         return self.frame("intl_rapm_rolling", """
             SELECT player_id, season, league_id, cutoff_date, orapm, drapm, rapm, off_equiv FROM rapm_rolling""")
+
+    def intl_season_totals_uncovered(self) -> pd.DataFrame | None:
+        """D-139: the provider's international season totals for player-league-seasons with no box score at all. Only the
+        portal holds them (``intl.player_season_coverage``); the sibling stores do not, so this returns None here."""
+        return None
+
+    def intl_rapm_dated(self) -> tuple | None:
+        """D-146: (ratings, league levels) of the dated international RAPM; portal snapshots only, None here."""
+        return None
+
+    def intl_game_seasons(self) -> pd.DataFrame | None:
+        """D-144: the provider's season per international game (``intl.game_seasons``, portal only); None here, so builds
+        from the frozen legacy stores resolve seasons exactly as before."""
+        return None
+
+    def intl_stale_league_seasons(self) -> set | None:
+        """D-144: (league, season) pairs whose games the portal's season repair moved (``intl.season_repairs``); None here."""
+        return None
 
     def league_calibration_shifts(self) -> pd.DataFrame | None:
         """Per-league-season shift of the cross-league RAPM calibration (D-100): ``calibrated = raw − shift`` with the

@@ -54,6 +54,9 @@ class FoldDataset:
     first_year_share: float | None = None        # D-062: mass share of first-season units per direction; None = natural
     future: pd.Series | None = None              # D-070: standardized later-career production per training unit_id
     backward_reader: str = "latest"              # D-109: channel reader for reconstruction windows ("latest" registered, "near")
+    summaries: F.SummaryStore | None = None      # D-139: season summaries (tables v21 and later); None = no summary inputs
+    summary_normalizer: F.SummaryNormalizer | None = None
+    summary_excluded: np.ndarray | None = None   # D-139: the strict control's summary records after the first NCAA season
 
     ASSUMED_ZERO = "NO_SEASON_LINE_AND_TEAM_MINUTE_SUM_CONSISTENT"
     WEIGHTINGS = ("player_balanced", "season_balanced")
@@ -99,9 +102,21 @@ class FoldDataset:
             rows = np.sort(rng.choice(rows, normalizer_rows, replace=False))
         vocab = F.static_vocab(train, store.schema)                                  # the store's feature schema (D-065)
         normalizer = F.Normalizer.fit(store, rows, cutoff, F.static_continuous(train, store.schema))
+        # D-139: season summaries obey the same rules as game rows — released by the training cutoff for normalization, held-out
+        # players excluded, and in the strict control every summary after the end of the player's first NCAA season removed.
+        sstore = snorm = s_excl = None
+        st = tables.get("season_summaries")
+        if st is not None and len(st):
+            sstore = F.SummaryStore.from_frame(st)
+            if exclude_post_first_season:
+                s_excl = post_first_season_summary_mask(sstore, tables["units"])
+            ok = (sstore.release <= cutoff) & ~np.isin(sstore.player_id, np.fromiter(m["heldout_players"], dtype=np.int64))
+            if s_excl is not None:
+                ok &= ~s_excl
+            snorm = F.SummaryNormalizer.fit(sstore, np.flatnonzero(ok))
         return cls(fold, store, normalizer, vocab, train.reset_index(drop=True), evaluate.reset_index(drop=True),
                    windows, m["heldout_players"], excluded, weighting, None if first_year_share is None else float(first_year_share),
-                   backward_reader=backward_reader)
+                   backward_reader=backward_reader, summaries=sstore, summary_normalizer=snorm, summary_excluded=s_excl)
 
     # ------------------------------------------------------------------ rows per unit
     def _channels(self, unit, cutoff_days: float):
@@ -112,6 +127,37 @@ class FoldDataset:
         if self.excluded_rows is not None:
             keep &= ~self.excluded_rows[rows]
         return rows[keep], ncaa
+
+    def _summary_rows(self, unit, cutoff_days: float):
+        """D-139: admissible summary records for a forward or forecast example: released by the cutoff; college records of
+        earlier seasons only (as the prior-NCAA channel); international records not removed by the strict control."""
+        if self.summaries is None:
+            return None, None
+        s = self.summaries; rows = s.rows(unit.player_id)
+        if len(rows) == 0:
+            return rows, rows
+        released = s.release[rows] <= cutoff_days
+        ncaa = rows[released & s.is_ncaa[rows] & (s.season[rows] < unit.season)]
+        keep = released & ~s.is_ncaa[rows]
+        if self.summary_excluded is not None:
+            keep &= ~self.summary_excluded[rows]
+        return rows[keep], ncaa
+
+    def _window_summary_rows(self, unit, window, cutoff_days: float) -> np.ndarray | None:
+        """D-139: international summary records inside a reconstruction window: seasons after the target NCAA season and no
+        later than the window's last season, released by the training cutoff. A window exists only where games exist, so a
+        later career known from summaries alone adds no window (stated limitation)."""
+        if self.summaries is None:
+            return None
+        s = self.summaries; rows = s.rows(unit.player_id)
+        if len(rows) == 0:
+            return rows
+        g = self._window_rows(unit, window)
+        last = int(self.store.season[g].max()) if len(g) else int(unit.season)
+        keep = ~s.is_ncaa[rows] & (s.season[rows] > int(unit.season)) & (s.season[rows] <= last) & (s.release[rows] <= cutoff_days)
+        if self.summary_excluded is not None:
+            keep &= ~self.summary_excluded[rows]
+        return rows[keep]
 
     def _window_rows(self, unit, window) -> np.ndarray:
         rows = self.store.rows(unit.player_id)
@@ -137,9 +183,11 @@ class FoldDataset:
         for i, unit in enumerate(units.itertuples(index=False)):
             cutoff = _days(unit.forecast_cutoff)
             intl, ncaa = self._channels(unit, cutoff)
+            s_intl, s_ncaa = self._summary_rows(unit, cutoff)
             forward.append(F.build_example(unit, store=self.store, normalizer=self.normalizer, static=z[i], static_mask=mask[i],
                                            static_cats=cats[i], intl_rows=intl, ncaa_rows=ncaa, cutoff_days=cutoff,
-                                           direction="-", weight=float(w_forward[i])))
+                                           direction="-", weight=float(w_forward[i]), summary_store=self.summaries,
+                                           summary_normalizer=self.summary_normalizer, intl_summary_rows=s_intl, ncaa_summary_rows=s_ncaa))
         if len(self.windows):
             wins = self.windows
             cutoff = _days(self.fold.training_cutoff)
@@ -149,12 +197,15 @@ class FoldDataset:
                 unit_cutoff = _days(unit.forecast_cutoff)
                 _, ncaa = self._channels(unit, unit_cutoff)
                 intl = self._window_rows(unit, window)
+                _, s_ncaa = self._summary_rows(unit, unit_cutoff)              # college summaries frozen at the target's cutoff, like ncaa
+                s_intl = self._window_summary_rows(unit, window, cutoff)
                 # The source window is dated at the training cutoff; the prior-NCAA context stays frozen at the
                 # target's forecast cutoff (D-095), so it matches the unit's forward example exactly.
                 recon.append(F.build_example(unit, store=self.store, normalizer=self.normalizer, static=z[i], static_mask=mask[i],
                                              static_cats=cats[i], intl_rows=intl, ncaa_rows=ncaa, cutoff_days=cutoff,
                                              direction="+", k=window.k, weight=float(w_recon[j]), ncaa_cutoff_days=unit_cutoff,
-                                             reader=self.backward_reader))
+                                             reader=self.backward_reader, summary_store=self.summaries,
+                                             summary_normalizer=self.summary_normalizer, intl_summary_rows=s_intl, ncaa_summary_rows=s_ncaa))
         if self.future is not None and len(self.future):
             for e in forward + recon:
                 v = self.future.get(e.unit_id, np.nan)
@@ -169,8 +220,11 @@ class FoldDataset:
         out = []
         for i, unit in enumerate(units.itertuples(index=False)):
             intl, ncaa = self._channels(unit, cutoff)
+            s_intl, s_ncaa = self._summary_rows(unit, cutoff)
             out.append(F.build_example(unit, store=self.store, normalizer=self.normalizer, static=z[i], static_mask=mask[i],
-                                       static_cats=cats[i], intl_rows=intl, ncaa_rows=ncaa, cutoff_days=cutoff, direction="-"))
+                                       static_cats=cats[i], intl_rows=intl, ncaa_rows=ncaa, cutoff_days=cutoff, direction="-",
+                                       summary_store=self.summaries, summary_normalizer=self.summary_normalizer,
+                                       intl_summary_rows=s_intl, ncaa_summary_rows=s_ncaa))
         return out
 
 
@@ -326,6 +380,24 @@ def post_first_season_mask(store: F.GameStore, units: pd.DataFrame) -> np.ndarra
     row_end = np.array([end_days.get(int(p), np.nan) for p in store.player_id], dtype=float)
     with np.errstate(invalid="ignore"):
         return (~store.is_ncaa) & (store.date > row_end)
+
+
+def post_first_season_summary_mask(summaries: F.SummaryStore, units: pd.DataFrame) -> np.ndarray:
+    """D-139, the D-041 strict control for summary records: international season records whose period ends after the END
+    of the player's first NCAA season (the same boundary as ``post_first_season_mask``; a straddling season is removed
+    whole, since a summary cannot be split). College records are untouched: they precede the first D-I season."""
+    earliest = units.sort_values(["player_id", "period_start"]).drop_duplicates("player_id").set_index("player_id")
+    first = pd.to_datetime(earliest["period_end"])
+    if "first_season" in earliest and "season" in earliest:
+        fs = pd.to_numeric(earliest["first_season"], errors="coerce")
+        before = (fs < pd.to_numeric(earliest["season"], errors="coerce")).fillna(False)
+        if before.any():
+            approx = pd.to_datetime(fs[before].astype("int64").astype(str) + "-04-30")
+            first = first.where(~before, approx.reindex(first.index))
+    end_days = {int(p): _days(d) for p, d in first.items() if pd.notna(d)}
+    row_end = np.array([end_days.get(int(p), np.nan) for p in summaries.player_id], dtype=float)
+    with np.errstate(invalid="ignore"):
+        return (~summaries.is_ncaa) & (summaries.end_days > row_end)
 
 
 def cohort_masks(units: pd.DataFrame) -> dict:

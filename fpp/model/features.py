@@ -74,6 +74,7 @@ HINDSIGHT_CATEGORICAL = ("class",)
 EVIDENCE_NAMES = ["n_games_log", "minutes_log", "coverage_share", "span_years", "gap_to_target_years",
                   "n_seasons", "starter_known_share", "strength_known_share", "age_known_share", "truncated"]
 TARGET_COUNTS = list(BOX_FIELDS)   # A2 K2 A3 K3 Af Kf ORB DRB AST STL BLK TOV PF — the COUNT_NAMES order
+SHOT_COUNTS = ("a2", "k2", "a3", "k3", "af", "kf")   # D-141: (attempts, makes) per shot type, for the eb_shooting summary
 
 
 # --------------------------------------------------------------------------- #
@@ -92,7 +93,8 @@ BASE_STATIC_CONTINUOUS = [
 ]
 assert [n for n, _, _ in BASE_STATIC_CONTINUOUS] == STATIC_CONTINUOUS
 
-BLOCKS = ("prior_league", "usage", "destination", "intl_rapm", "on3", "hs", "hs_alumni", "league_strength", "lower_div")
+BLOCKS = ("prior_league", "usage", "team_shares", "destination", "intl_rapm", "on3", "hs", "hs_alumni", "league_strength", "lower_div", "ld_shooting",
+          "intl_rapm_dated")
 # The production model (D-100, adopted 2026-11-09 after four fold/seed pairs): `v9` without blocks, and `auto` on tables
 # that carry these blocks' columns. The D-065 set added `usage` and `intl_rapm`, which cost every cohort (most of all
 # first-year internationals); runs record their blocks explicitly, so saved runs keep the set they were trained with.
@@ -104,11 +106,22 @@ BLOCK_GAME_FIELDS = {
               ("ast_share", "ast_share", "identity"), ("reb_share", "reb_share", "identity"), ("tov_share", "tov_share", "identity"),
               ("team_poss", "team_poss", "log1p"), ("min_rank_on_team", "min_rank_on_team", "log1p"),
               ("n_team_contributors", "n_team_contributors", "log1p")],
+    # D-138 (tables v21): per game, the player's share of the team's minutes; for each major statistic his absolute share of
+    # the team's total, and that share relative to his share of minutes (rebounds: of the rebounds available)
+    "team_shares": [("min_share", "min_share", "identity")]
+                   + [(f"abs_{c}", f"abs_{c}", "identity") for c in ("pts", "a2", "a3", "af", "orb", "drb", "ast", "stl", "blk", "tov", "pf")]
+                   + [(f"rel_{c}", f"rel_{c}", "log1p") for c in ("pts", "a2", "a3", "af", "orb", "drb", "ast", "stl", "blk", "tov", "pf")],
     "intl_rapm": [("rapm_orapm", "rapm_orapm", "identity"), ("rapm_drapm", "rapm_drapm", "identity"),
                   ("rapm_off_equiv", "rapm_off_equiv", "log1p"), ("rapm_snapshot_age", "rapm_snapshot_age_days", "log1p")],
     # D-100 (tables v17): the game's league on the cross-league RAPM scale, −(calibration shift) of the prior season,
     # EuroLeague 0, higher = stronger; one shared scale the competition embedding cannot give rare leagues
     "league_strength": [("league_strength", "league_strength", "identity")],
+    # D-146 (tables v21): the dated international RAPM, the player's latest weekly rating in the game's league dated strictly
+    # before the game; league-relative ratings, the sd of their error, recency-weighted possessions, the rating's age, and the
+    # league's offensive and defensive levels within its fit group
+    "intl_rapm_dated": [("drapm_o", "drapm_o", "identity"), ("drapm_d", "drapm_d", "identity"), ("drapm_sd", "drapm_sd", "identity"),
+                        ("drapm_poss", "drapm_poss", "log1p"), ("drapm_age", "drapm_age_days", "log1p"),
+                        ("drapm_off_level", "drapm_off_level", "identity"), ("drapm_def_level", "drapm_def_level", "identity")],
 }
 # Static unit fields of the optional blocks.
 BLOCK_STATIC_FIELDS = {
@@ -140,6 +153,10 @@ BLOCK_STATIC_FIELDS = {
                   ("ld_stlblk40", "ld_stlblk40", "identity"), ("ld_tov40", "ld_tov40", "identity"),
                   ("ld_fga40", "ld_fga40", "identity"), ("ld_fg3a_share", "ld_fg3a_share", "identity"),
                   ("ld_fta_rate", "ld_fta_rate", "identity"), ("ld_ts", "ld_ts", "identity")],
+    # D-133 (tables v20): the same season's three-point and free-throw record — attempts and shrunk percentages — which the
+    # lower_div block does not carry; used together with lower_div
+    "ld_shooting": [("ld_fg3a_log", "ld_fg3a", "log1p"), ("ld_fg3_pct", "ld_fg3_pct", "identity"),
+                    ("ld_fta_log", "ld_fta", "log1p"), ("ld_ft_pct", "ld_ft_pct", "identity")],
 }
 BLOCK_STATIC_CATEGORICAL = {"prior_league": ["prior_league"], "hs": ["hs_region"]}
 
@@ -345,6 +362,101 @@ class GameStore:
 
 
 # --------------------------------------------------------------------------- #
+# Season summaries (D-139; paper sec:summary): records where no game logs cover the period
+# --------------------------------------------------------------------------- #
+
+SUMMARY_LEVEL_CODES = {"LOWER": 1, "D1": 2, "INTL": 3}
+SUMMARY_RAW_FIELDS = ["log_gp", "log_min", "mpg", "gs_share", "pts40", "trb40", "ast40", "stl40", "blk40", "tov40", "pf40",
+                      "fga40", "fg3a40", "fta40", "fg2_pct", "fg3_pct", "ft_pct", "fg3a_share", "league_strength"]
+SUMMARY_FIELDS = SUMMARY_RAW_FIELDS + ["years_before"]          # years_before: target start minus period end, per example
+MAX_SUMMARIES = 24
+
+
+@dataclass
+class SummaryStore:
+    raw: np.ndarray            # [S, len(SUMMARY_RAW_FIELDS)] float32, NaN = missing
+    level: np.ndarray          # [S] int32 code (SUMMARY_LEVEL_CODES)
+    player_id: np.ndarray      # [S] int64
+    season: np.ndarray         # [S] int32
+    end_days: np.ndarray       # [S] float64
+    release: np.ndarray        # [S] float64
+    is_ncaa: np.ndarray        # [S] bool: college channel (lower division, Division I); otherwise international
+    minutes: np.ndarray        # [S] float32
+    index: dict = field(default_factory=dict)
+
+    @classmethod
+    def from_frame(cls, t: pd.DataFrame) -> "SummaryStore":
+        t = t.sort_values(["player_id", "period_end", "summary_id"]).reset_index(drop=True)
+        num = lambda c: pd.to_numeric(t[c], errors="coerce").astype("float64").to_numpy() if c in t else np.full(len(t), np.nan)   # noqa: E731
+        gp, mn = num("GP"), num("MIN")
+        per40 = lambda c: np.where(mn > 0, 40.0 * num(c) / np.where(mn > 0, mn, 1.0), np.nan)                                   # noqa: E731
+        fga, fg3a, fgm, fg3m, fta, ftm = num("FGA"), num("FG3A"), num("FGM"), num("FG3M"), num("FTA"), num("FTM")
+        pct = lambda k, a: np.where(a >= 5, k / np.where(a > 0, a, 1.0), np.nan)                                               # noqa: E731
+        cols = {"log_gp": np.log1p(gp), "log_min": np.log1p(mn), "mpg": np.where(gp > 0, mn / np.where(gp > 0, gp, 1.0), np.nan),
+                "gs_share": np.clip(np.where(gp > 0, num("GS") / np.where(gp > 0, gp, 1.0), np.nan), 0, 1),
+                "pts40": per40("PTS"), "trb40": per40("TRB"), "ast40": per40("AST"), "stl40": per40("STL"), "blk40": per40("BLK"),
+                "tov40": per40("TOV"), "pf40": per40("PF"), "fga40": per40("FGA"), "fg3a40": per40("FG3A"), "fta40": per40("FTA"),
+                "fg2_pct": pct(fgm - fg3m, fga - fg3a), "fg3_pct": pct(fg3m, fg3a), "ft_pct": pct(ftm, fta),
+                "fg3a_share": np.where(fga >= 5, fg3a / np.where(fga > 0, fga, 1.0), np.nan), "league_strength": num("league_strength")}
+        raw = np.stack([cols[c] for c in SUMMARY_RAW_FIELDS], axis=1).astype(np.float32)
+        raw[~np.isfinite(raw)] = np.nan
+        s = cls(raw=raw, level=t["level"].map(SUMMARY_LEVEL_CODES).fillna(0).astype(np.int32).to_numpy(),
+                player_id=t["player_id"].astype(np.int64).to_numpy(), season=t["season"].astype(np.int32).to_numpy(),
+                end_days=_days(t["period_end"]), release=_days(t["release_date"]), is_ncaa=(t["channel"] == "ncaa").to_numpy(),
+                minutes=np.nan_to_num(mn).astype(np.float32))
+        n = len(t)
+        if n:
+            starts = np.flatnonzero(np.r_[True, s.player_id[1:] != s.player_id[:-1]]); stops = np.r_[starts[1:], n]
+            s.index = {int(s.player_id[a]): (int(a), int(b)) for a, b in zip(starts, stops)}
+        return s
+
+    def rows(self, player_id: int) -> np.ndarray:
+        a, b = self.index.get(int(player_id), (0, 0))
+        return np.arange(a, b)
+
+
+@dataclass
+class SummaryNormalizer:
+    mu: np.ndarray
+    sigma: np.ndarray
+
+    @classmethod
+    def fit(cls, store: SummaryStore, rows: np.ndarray) -> "SummaryNormalizer":
+        x = store.raw[rows] if len(rows) else np.full((1, len(SUMMARY_RAW_FIELDS)), np.nan)
+        with np.errstate(all="ignore"):
+            mu, sigma = np.nanmean(x, axis=0), np.nanstd(x, axis=0)
+        return cls(np.nan_to_num(mu).astype(np.float64), np.nan_to_num(sigma).astype(np.float64))
+
+
+@dataclass
+class SummaryChannel:
+    x: np.ndarray          # [S, len(SUMMARY_FIELDS)] standardized, zero where masked
+    mask: np.ndarray       # [S, len(SUMMARY_FIELDS)]
+    level: np.ndarray      # [S] int
+    weight: np.ndarray     # [S] minutes + 1
+    present: bool
+
+    @classmethod
+    def empty(cls) -> "SummaryChannel":
+        f = len(SUMMARY_FIELDS)
+        return cls(np.zeros((0, f), np.float32), np.zeros((0, f), bool), np.zeros(0, np.int32), np.zeros(0, np.float32), False)
+
+
+def build_summary_channel(store: SummaryStore | None, rows: np.ndarray, normalizer: SummaryNormalizer | None, target_days: float) -> SummaryChannel:
+    """The summary records of one channel for one example; ``rows`` are already admissible (see FoldDataset)."""
+    if store is None or normalizer is None or len(rows) == 0:
+        return SummaryChannel.empty()
+    rows = rows[-MAX_SUMMARIES:]
+    raw = store.raw[rows].astype(np.float64)
+    mask = ~np.isnan(raw)
+    z = np.where(mask, (raw - normalizer.mu) / (normalizer.sigma + EPS), 0.0)
+    years = np.log1p(np.maximum(target_days - store.end_days[rows], 0.0) / YEAR_DAYS)
+    x = np.concatenate([z, years[:, None]], axis=1).astype(np.float32)
+    m = np.concatenate([mask, np.ones((len(rows), 1), bool)], axis=1)
+    return SummaryChannel(x, m, store.level[rows], (store.minutes[rows] + 1.0).astype(np.float32), True)
+
+
+# --------------------------------------------------------------------------- #
 # Fold-specific normalization
 # --------------------------------------------------------------------------- #
 
@@ -464,6 +576,7 @@ class Channel:
     evidence: np.ndarray   # [10]
     present: bool
     anchor_days: float = np.nan   # the reader's anchor date (days) among the retained rows; source age and gap are measured there
+    shots: np.ndarray | None = None   # D-141: [T, 6] per-game counts a2, k2, a3, k3, af, kf (NaN = unknown) for the eb_shooting summary
 
     @classmethod
     def empty(cls, n_fields: int) -> "Channel":
@@ -471,7 +584,7 @@ class Channel:
         return cls(z, np.zeros((0, n_fields), dtype=bool), np.zeros((0, len(CATEGORICAL)), dtype=np.int32),
                    np.zeros((0, len(CLOCK_NAMES)), dtype=np.float32), np.zeros(0, dtype=np.float32),
                    np.zeros(0, dtype=np.float32), np.zeros(0, dtype=np.int32), np.zeros(0, dtype=np.int32),
-                   np.zeros(len(EVIDENCE_NAMES), dtype=np.float32), False)
+                   np.zeros(len(EVIDENCE_NAMES), dtype=np.float32), False, shots=np.zeros((0, len(SHOT_COUNTS)), dtype=np.float32))
 
 
 def build_channel(store: GameStore, rows: np.ndarray, *, cutoff_days: float, target_days: float,
@@ -505,9 +618,11 @@ def build_channel(store: GameStore, rows: np.ndarray, *, cutoff_days: float, tar
         span, (target_days - anchor) / YEAR_DAYS, float(len(np.unique(seasons))),
         float(mask[:, col["starter"]].mean()), float(mask[:, col["opp_adj_o"]].mean()),
         float(mask[:, col["age_at_game"]].mean()), float(truncated)], dtype=np.float32)
+    # D-141: the shot counts of the same retained rows, recovered from their log1p fields (NaN stays unknown)
+    shots = np.rint(np.expm1(raw[:, [col[c] for c in SHOT_COUNTS]].astype(np.float64))).astype(np.float32)
     return Channel(x, mask, store.cats[rows], clocks.astype(np.float32), (minutes + 1.0).astype(np.float32),
                    recency.astype(np.float32), seasons.astype(np.int32), np.arange(len(rows), dtype=np.int32), evidence, True,
-                   float(anchor))
+                   float(anchor), shots)
 
 
 @dataclass
@@ -524,11 +639,15 @@ class Example:
     time_mask: np.ndarray
     targets: dict
     weight: float = 1.0
+    intl_sum: "SummaryChannel | None" = None     # D-139: season summaries of the international channel
+    ncaa_sum: "SummaryChannel | None" = None     # D-139: season summaries of the college channel
 
 
 def build_example(unit, *, store: GameStore, normalizer: Normalizer, static, static_mask, static_cats,
                   intl_rows: np.ndarray, ncaa_rows: np.ndarray, cutoff_days: float, direction: str,
-                  k=(), weight: float = 1.0, ncaa_cutoff_days: float | None = None, reader: str = "latest") -> Example:
+                  k=(), weight: float = 1.0, ncaa_cutoff_days: float | None = None, reader: str = "latest",
+                  summary_store: "SummaryStore | None" = None, summary_normalizer: "SummaryNormalizer | None" = None,
+                  intl_summary_rows: np.ndarray | None = None, ncaa_summary_rows: np.ndarray | None = None) -> Example:
     """``cutoff_days`` dates the source channel's context; ``ncaa_cutoff_days`` (default: the same) dates the prior-NCAA
     channel's. A reconstruction example passes the target's forecast cutoff there, so its prior-NCAA context stays
     frozen at the target forecast date, identical to the forward example of the same unit (D-095). ``reader`` applies to
@@ -555,7 +674,10 @@ def build_example(unit, *, store: GameStore, normalizer: Normalizer, static, sta
         "overtime": float(unit.overtime_periods), "overtime_known": bool(unit.overtime_known),
         "schedule": int(unit.scheduled_games),
     }
-    return Example(unit.unit_id, direction, tuple(k), intl, ncaa, static, static_mask, static_cats, t_v, t_m, targets, weight)
+    empty = np.zeros(0, dtype=np.int64)
+    intl_sum = build_summary_channel(summary_store, empty if intl_summary_rows is None else intl_summary_rows, summary_normalizer, target_days)
+    ncaa_sum = build_summary_channel(summary_store, empty if ncaa_summary_rows is None else ncaa_summary_rows, summary_normalizer, target_days)
+    return Example(unit.unit_id, direction, tuple(k), intl, ncaa, static, static_mask, static_cats, t_v, t_m, targets, weight, intl_sum, ncaa_sum)
 
 
 # --------------------------------------------------------------------------- #
@@ -573,6 +695,8 @@ def _pad_channel(channels: list[Channel]):
     clocks = torch.zeros(B, T, K); w = torch.zeros(B, T); rec = torch.zeros(B, T); valid = torch.zeros(B, T, dtype=torch.bool)
     season = torch.zeros(B, T, dtype=torch.long); order = torch.zeros(B, T, dtype=torch.long)
     evidence = torch.zeros(B, len(EVIDENCE_NAMES)); present = torch.zeros(B, dtype=torch.bool)
+    S = len(SHOT_COUNTS) // 2
+    shots = torch.zeros(B, T, 2 * S); shots_known = torch.zeros(B, T, S, dtype=torch.bool)      # D-141
     for i, c in enumerate(channels):
         n = len(c.weight)
         if n:
@@ -580,14 +704,35 @@ def _pad_channel(channels: list[Channel]):
             clocks[i, :n] = torch.from_numpy(c.clocks); w[i, :n] = torch.from_numpy(c.weight); rec[i, :n] = torch.from_numpy(c.recency)
             season[i, :n] = torch.from_numpy(c.season.astype(np.int64)); order[i, :n] = torch.from_numpy(c.order.astype(np.int64))
             valid[i, :n] = True
+            if c.shots is not None and len(c.shots) == n:
+                known = ~np.isnan(c.shots[:, 0::2]) & ~np.isnan(c.shots[:, 1::2])
+                shots[i, :n] = torch.from_numpy(np.nan_to_num(c.shots).astype(np.float32)); shots_known[i, :n] = torch.from_numpy(known)
         evidence[i] = torch.from_numpy(c.evidence); present[i] = c.present
     return {"x": x, "mask": m, "cats": cats, "clocks": clocks, "weight": w, "recency": rec, "valid": valid,
-            "season": season, "order": order, "evidence": evidence, "present": present}
+            "season": season, "order": order, "evidence": evidence, "present": present, "shots": shots, "shots_known": shots_known}
+
+
+def _pad_summary(channels: list) -> dict:
+    import torch
+    channels = [c if c is not None else SummaryChannel.empty() for c in channels]
+    B, F = len(channels), len(SUMMARY_FIELDS)
+    S = max(1, max((len(c.weight) for c in channels), default=0))
+    x = torch.zeros(B, S, F); m = torch.zeros(B, S, F, dtype=torch.bool); level = torch.zeros(B, S, dtype=torch.long)
+    w = torch.zeros(B, S); valid = torch.zeros(B, S, dtype=torch.bool); present = torch.zeros(B, dtype=torch.bool)
+    for i, c in enumerate(channels):
+        n = len(c.weight)
+        if n:
+            x[i, :n] = torch.from_numpy(c.x); m[i, :n] = torch.from_numpy(c.mask); level[i, :n] = torch.from_numpy(c.level.astype(np.int64))
+            w[i, :n] = torch.from_numpy(c.weight); valid[i, :n] = True
+        present[i] = bool(c.present)
+    return {"x": x, "mask": m, "level": level, "weight": w, "valid": valid, "present": present}
 
 
 def collate(examples: list[Example]) -> dict:
     import torch
     batch = {
+        "intl_sum": _pad_summary([e.intl_sum for e in examples]),     # D-139 (empty unless the dataset holds summaries)
+        "ncaa_sum": _pad_summary([e.ncaa_sum for e in examples]),
         "intl": _pad_channel([e.intl for e in examples]),
         "ncaa": _pad_channel([e.ncaa for e in examples]),
         "static": torch.from_numpy(np.stack([e.static for e in examples])),
@@ -624,7 +769,8 @@ def drop_history(example: Example, p: float, rng: np.random.Generator) -> Exampl
     keep[1] = True                                         # target age is known without any history
     time, time_mask = np.where(keep, time, 0.0).astype(time.dtype), time_mask & keep
     return Example(example.unit_id, example.direction, example.k, Channel.empty(example.intl.x.shape[1]), example.ncaa,
-                   example.static, example.static_mask, example.static_cats, time, time_mask, example.targets, example.weight)
+                   example.static, example.static_mask, example.static_cats, time, time_mask, example.targets, example.weight,
+                   None, example.ncaa_sum)                       # the international summaries go with the international history
 
 
 def drop_games(example: Example, p: float, rng: np.random.Generator) -> Example:
@@ -650,7 +796,7 @@ def drop_games(example: Example, p: float, rng: np.random.Generator) -> Example:
         evidence[0] = np.log1p(len(rows))
         evidence[1] = np.log1p(float(np.maximum(minutes, 0.0).sum()))
         return Channel(ch.x[rows], ch.mask[rows], ch.cats[rows], clocks, ch.weight[rows], ch.recency[rows], ch.season[rows], ch.order[rows],
-                       evidence.astype(np.float32), ch.present)
+                       evidence.astype(np.float32), ch.present, shots=None if ch.shots is None else ch.shots[rows])
 
     return Example(example.unit_id, example.direction, example.k, thin(example.intl), thin(example.ncaa), example.static, example.static_mask,
-                   example.static_cats, example.time, example.time_mask, example.targets, example.weight)
+                   example.static_cats, example.time, example.time_mask, example.targets, example.weight, example.intl_sum, example.ncaa_sum)

@@ -90,7 +90,7 @@ The backward task updates exactly the parts a forward forecast uses: the game en
 Every comparison is paired on the same players, scored by the log probability the model assigns to the season that happened, with a **strict control** that never sees a game dated after a player's first college season. Rolling folds, dated cutoffs, one registered one-shot test.
 
 > [!NOTE]
-> Every season shown is out of sample. Each row's models were trained only on seasons before the one scored, every input game was released before the forecast cutoff, and the 2025–26 comparison was registered before that season was scored.
+> Every season shown is out of sample. Each row's models were trained only on seasons before the one scored, every input game was released before the forecast cutoff, and the 2025–26 comparison was registered before that season was scored. It was registered after the season had been played (a locked retrospective holdout), and the registration names one fit as primary and one as replication; both are in the table below.
 
 <p align="center">
   <img src="assets/fig_evidence_dark.png" alt="Later-career training, season by season: probability ratios with 95% intervals for freshmen with tracked pre-college games. 2021–22, four fits: 3.3× [2.1, 5.2]. 2022–23, four fits: 2.6× [1.6, 4.2]; a season further ahead: 2.4× [1.5, 4.0]. 2023–24, a season further ahead: 2.2× [1.5, 3.3]. 2025–26, registered one-shot test, scored September 2026: 1.5× [1.1, 2.0]." width="860">
@@ -102,7 +102,9 @@ Every comparison is paired on the same players, scored by the log probability th
 | 2022–23, held out (n 124) | four | **+0.97** [+0.50, +1.44] | 2.6× | 65% |
 | 2022–23, a season further ahead (n 124) | two, mixed | **+0.88** [+0.39, +1.38] | 2.4× | |
 | 2023–24, a season further ahead (n 153) | two, mixed | **+0.80** [+0.40, +1.20] | 2.2× | |
-| 2025–26, registered one-shot test (n 307) | two | **+0.39** [+0.10, +0.68] | 1.5× | 50% |
+| 2025–26, registered test (n 307): average of its two fits | two | **+0.39** [+0.10, +0.68] | 1.5× | 50% |
+| — registered primary fit | one | +0.26 [−0.12, +0.64] | 1.3× | |
+| — registered replication fit | one | **+0.52** [+0.16, +0.88] | 1.7× | |
 
 The probability ratio is e^gain: the seasons that actually happened were that many times more probable, as a geometric mean over players, under the model that learned backward. Bold marks a 95% interval above zero. Single fits: 2021–22 +1.08, +1.24, +1.63 and +0.79, every interval above zero; 2022–23 +0.53, +2.10, +0.54 and +0.72, all positive with two intervals above zero; the test +0.26 [−0.12, +0.64] for the registered primary fit and +0.52 [+0.16, +0.88] for the replication fit. "A season further ahead" is the deployment horizon: the model is trained through season *v*−2, stopped on *v*−1 and scored on *v*+1, reading season *v* only as history, and its two fits are mixed as the published forecasts are. The held-out cohorts are players with international or national-team games; the test cohort also counts the 23 freshmen whose only tracked games are US showcases. On the test, the continuous ranked probability score (CRPS) improves by 6–8% for season minutes, points, rebounds and assists.
 
@@ -111,7 +113,9 @@ For international entrants alone (n 94 and 105) the four-fit gains are +1.17 [+0
 **Why is the gain smaller in 2025–26?** We have more forward examples. The backward task matters most when direct examples of the international-to-NCAA move are scarce, and they are becoming less scarce: the fits scored on 2021–22 had seen about 1,600 international entrants' first seasons, the fits scored on 2025–26 about 2,100, and the 2025–26 entering class is far larger than any before it (313 entrants, against at most 181). As the direct evidence grows, the control already knows more of what the later careers teach. The test cohort is also broader and more than twice as large as the held-out ones, and no experiment here separates these effects.
 
 > [!IMPORTANT]
-> The first four rows are development evidence. They are out of sample, but they had been inspected, and they were scored in November 2026 after three blocks of input were added to the model (see [What we tried next](#what-we-tried-next)); those inputs were chosen on 2021–22 and 2022–23, on overall accuracy rather than on this comparison. The registered test was scored once, in September 2026, with the inputs the model had then. A one-shot test is not rescored, so the next test is the 2026–27 season now being played.
+> The first four rows are development evidence. They are out of sample, but they had been inspected, and they were scored in November 2026 after three blocks of input were added to the model (see [What we tried next](#what-we-tried-next)); those inputs were chosen on 2021–22 and 2022–23, on overall accuracy rather than on this comparison. The registered test was scored once, in September 2026, with the inputs the model had then. Its registration (29 September 2026) named the cohort of 307 and designated one fit as primary and the other as replication. The primary fit's gain has an interval that includes zero and the replication fit's does not; the two-fit average shown in the table and the figures was adopted after both had been scored. A one-shot test is not rescored, so the next test is the 2026–27 season now being played.
+
+> **Known issue, 16 November 2026.** One input, the data provider's eligibility class, marks redshirt seasons after the fact in the seasons through 2024–25. The full model and the control both read it. The gain above persists among international entrants without the label (+1.02 across the two paired seasons, against +0.95 with them), and the registered test has one labelled player; but both models were trained with the label, so the refit is the real test. It does flatter both models' absolute accuracy in the development seasons, and the published 2026–27 forecasts, where no player carries the label yet, are probably too confident that a first-year player will appear. A refit that does not read the field is running; these numbers, the figures and the forecasts will be updated when it is done.
 
 <details>
 <summary><b>Terms used on this page</b></summary>
@@ -121,7 +125,7 @@ For international entrants alone (n 94 and 105) the four-fit gains are +1.17 [+0
 - **CRPS.** The continuous ranked probability score: the expected distance between a forecast distribution and the value that happened, in the statistic's own units; lower is better. Skill is the share of the control's CRPS that the full model removes.
 - **Strict control.** The same model trained without any game dated after a player's first college season, so it never learns from later careers.
 - **Held-out season.** A season scored by fits trained only on earlier seasons. The **registered test**, 2025–26, had its comparison and metrics written down before it was scored, and was scored once.
-- **Fit.** One training run with one random seed. 2021–22 and 2022–23 were each fitted four times and the registered test twice; a row averages its fits' gains player by player before the interval is taken. "Mixed" means the fits' forecast distributions are averaged first, as in the published forecasts.
+- **Fit.** One training run with one random seed. 2021–22 and 2022–23 were each fitted four times and the registered test twice; a row averages its fits' gains player by player before the interval is taken (for the registered test that average was adopted after both fits were scored; the registration reports them separately). "Mixed" means the fits' forecast distributions are averaged first, as in the published forecasts.
 
 </details>
 
@@ -266,11 +270,11 @@ The reference tower has 60,683 parameters and trains in about fifteen minutes an
 
 | Path | What |
 |---|---|
-| `fpp/data` | Dated data contracts: calendars and cutoffs, immutable game records, nested reconstruction windows, routing of games and summaries, rolling folds, the table assembler over the upstream stores |
-| `fpp/model` | The season distribution and its observed-data likelihood (NumPy/SciPy reference and a differentiable PyTorch twin), feature construction, the game tower, pooling, heads; the evaluated extensions (teacher, latent-career model), off by default |
+| `fpp/data` | Dated data contracts: calendars and cutoffs, immutable game records, nested reconstruction windows, routing of games and summaries, rolling folds, the table assembler over the upstream stores; [`DATA_SOURCES.md`](fpp/data/DATA_SOURCES.md) describes the move to portal_pivot_db as the single source |
+| `fpp/model` | The season distribution and its observed-data likelihood (NumPy/SciPy reference and a differentiable PyTorch twin), feature construction, the game tower, pooling, heads; the evaluated extensions (teacher, latent-career model), off by default; [`GAME_TOWER_INPUTS.md`](fpp/model/GAME_TOWER_INPUTS.md) lists what the tower reads per game and the inputs for players it cannot see |
 | `fpp/experiments` | Training and scoring of one arm on one fold, fold reports, intercept-only recovery; the distillation and latent-career experiments |
 | `fpp/calibration.py` | Post-fit calibration and head adaptation, evaluated and not part of the forecasts |
-| `tests/` | 299 tests: likelihood identities, cutoff and leakage guards, strict-control masks, weighting, cross-stopping, every architecture option reproducing the registered model by default |
+| `tests/` | 302 tests: likelihood identities, cutoff and leakage guards, strict-control masks, weighting, cross-stopping, every architecture option reproducing the registered model by default |
 | `config/protocol.json` | The calendar, cutoffs, fold layout and numerical tolerances the code enforces. Its arm letters and four-year reconstruction horizon are the original design; the recipe actually compared (the full model against the strict control, every later season, two fits) is fixed in `TEST_REGISTRATION_2026.md` in the release |
 | `replication/` | Frozen scoring scripts, the NCAA team totals and PER constants they read, the abstract source and its figure scripts, the scripts and data file behind this page's scoreboard, evidence and 2026–27 figures, and the archive checksums |
 | `data/` | The 2026–27 forecast cohort |

@@ -19,6 +19,7 @@ units is scored alongside as the baseline every arm must beat.
 from __future__ import annotations
 
 import dataclasses
+import gc
 
 import json
 import math
@@ -57,15 +58,24 @@ def _subset(ds: FoldDataset, unit_mask: np.ndarray, window_mask: np.ndarray | No
     return dataclasses.replace(ds, train_units=units, windows=windows)
 
 
+INDEX_COLUMNS = ("player_id", "source", "season_guard", "date", "release_date", "season", "record_id")   # what player_index and the windows read
 CROSS_STOP_SALT = 20260930      # D-067: fixed, seed-independent, so the two halves of a pair are exact complements
+
+
+def cross_stop_parts(players, folds: int = 2) -> tuple[set, ...]:
+    """Split the validation season's players into ``folds`` balanced parts by one fixed permutation (D-067; K-fold
+    generalisation 2026-11-20). Member k of a K-member ensemble early-stops on part k and trains on the others, so every
+    validation player stops exactly one member. ``folds=2`` gives exactly the D-067 halves."""
+    if int(folds) < 2:
+        raise ValueError("cross-stopping needs at least two parts")
+    p = np.array(sorted(int(x) for x in players), dtype=np.int64)
+    perm = np.random.default_rng(CROSS_STOP_SALT).permutation(len(p))
+    return tuple(set(p[idx].tolist()) for idx in np.array_split(perm, int(folds)))
 
 
 def cross_stop_halves(players) -> tuple[set, set]:
     """Split the validation season's players into two balanced halves by a fixed permutation (D-067)."""
-    p = np.array(sorted(int(x) for x in players), dtype=np.int64)
-    perm = np.random.default_rng(CROSS_STOP_SALT).permutation(len(p))
-    cut = (len(p) + 1) // 2
-    return set(p[perm[:cut]].tolist()), set(p[perm[cut:]].tolist())
+    return cross_stop_parts(players, 2)
 
 
 def season_masks(tu: pd.DataFrame, *, train_max_season: int, stop_season: int, stop_players=None):
@@ -127,8 +137,9 @@ def shuffle_reconstruction_targets(examples, units: pd.DataFrame, rng: np.random
 
 
 PRETRAIN_ARMS = {"B", "C", "C_shuf"}
-RECON_ARMS = {"C", "C_shuf", "AR"}       # AR = A plus reconstruction, no pretraining; D (C + forward fine-tuning) is not implemented
-ARMS = {"A", "AR", "B", "C", "C_shuf"}
+RECON_ARMS = {"C", "C_shuf", "AR", "AR_shuf"}   # AR = A plus reconstruction, no pretraining; D (C + forward fine-tuning) is not implemented
+SHUFFLE_ARMS = {"C_shuf", "AR_shuf"}            # D-032 shuffle; AR_shuf = AR with shuffled pairing (D-143, 2026-11-20)
+ARMS = {"A", "AR", "AR_shuf", "B", "C", "C_shuf"}
 BATCH_NORMALIZERS = ("weight", "size")
 
 
@@ -349,8 +360,10 @@ def run_arm(*, tables: Path, fold_season: int, arm: str, seed: int, out: Path, e
             game_dropout: float = 0.0, average_last: int = 1,
             head_hidden: int = 0, attention_pool: bool = False, lr_decay: float = 1.0, train_overtime_tail: float | None = None,
             row_guard: bool = True, test_season: int | None = None, history_dropout: float = 0.0,
-            static_branch: bool = False, history_dropout_scope: str = "any", batch_normalizer: str = "weight",
-            teacher_caches=None, distill_alpha: float = 0.0, distill_beta: float = 0.0, backward_reader: str = "latest") -> dict:
+            static_branch: bool = False, volume_law: bool = False, summary_channel: bool = False, history_dropout_scope: str = "any", batch_normalizer: str = "weight",
+            eb_shooting: bool = False, cross_stop_folds: int = 2,
+            teacher_caches=None, distill_alpha: float = 0.0, distill_beta: float = 0.0, backward_reader: str = "latest",
+            linked_law: bool = False, conditional_law: bool = False) -> dict:
     if history_dropout_scope not in HISTORY_DROPOUT_SCOPES:
         raise ValueError(f"history_dropout_scope must be one of {HISTORY_DROPOUT_SCOPES}")
     if batch_normalizer not in BATCH_NORMALIZERS:
@@ -363,8 +376,10 @@ def run_arm(*, tables: Path, fold_season: int, arm: str, seed: int, out: Path, e
         raise ValueError("distillation weights need --teacher-cache directories")
     if arm not in ARMS:
         raise ValueError(f"arm must be one of {sorted(ARMS)}; D (C plus forward fine-tuning) is not implemented")
-    if cross_stop not in (None, 0, 1):
-        raise ValueError("cross_stop must be 0, 1 or None")
+    if int(cross_stop_folds) < 2:
+        raise ValueError("cross_stop_folds must be at least 2")
+    if cross_stop is not None and not (0 <= int(cross_stop) < int(cross_stop_folds)):
+        raise ValueError(f"cross_stop must be None or 0 … {int(cross_stop_folds) - 1}")
     if model_kind not in {"tower", "aggregate"}:
         raise ValueError("model_kind must be 'tower' (reference) or 'aggregate' (feature baseline)")
     if arm in PRETRAIN_ARMS and model_kind != "tower":
@@ -411,7 +426,10 @@ def run_arm(*, tables: Path, fold_season: int, arm: str, seed: int, out: Path, e
     store = F.GameStore.from_frame(tab["games"], dobs=dobs, schema=fs, row_guard=row_guard)
     n_fields, n_static = len(fs.field_names), len(fs.static_continuous)
     fold = Fold(fold_season, "deployment" if deploy else "development" if fold_season <= 2023 else "selection" if fold_season < protocol_test else "test")
-    ds = FoldDataset.build(tab, fold, store, test_cohort_players=test_players, index=player_index(tab["games"]), seed=seed,
+    # Memory (2026-11-20): the per-player index is read only for the reconstruction windows' dates, seasons and record ids, so it
+    # is built from those columns alone (same rows, same order) instead of all 128 columns of 5M non-NCAA rows.
+    index = player_index(tab["games"][[c for c in INDEX_COLUMNS if c in tab["games"].columns]])
+    ds = FoldDataset.build(tab, fold, store, test_cohort_players=test_players, index=index, seed=seed,
                            exclude_assumed_zeros=exclude_assumed_zeros, k_values=tuple(recon_k), max_years=recon_max_years,
                            exclude_post_first_season=exclude_post_first_season_logs, label_scope=label_scope,
                            weighting=weighting, first_year_share=first_year_share, backward_reader=backward_reader)
@@ -424,9 +442,9 @@ def run_arm(*, tables: Path, fold_season: int, arm: str, seed: int, out: Path, e
     # units remain forward training examples (earlier labels, inputs before those units' own cutoffs).
     season_players = set(ds.train_units.loc[ds.train_units["season"] == fold_season - 1, "player_id"])
     # D-067 cross-stopping: only the stopping half is held out; the other half's validation-season units are training labels.
-    stop_players = season_players if cross_stop is None else cross_stop_halves(season_players)[cross_stop]
+    stop_players = season_players if cross_stop is None else cross_stop_parts(season_players, cross_stop_folds)[cross_stop]
     cross_stop_info = None if cross_stop is None else {
-        "stopping_half": cross_stop, "salt": CROSS_STOP_SALT, "validation_season_players": len(season_players),
+        "stopping_half": cross_stop, "folds": int(cross_stop_folds), "salt": CROSS_STOP_SALT, "validation_season_players": len(season_players),
         "stop_players": len(stop_players), "players_trained_from_validation_season": len(season_players - stop_players)}
     if len(ds.windows):
         ds = dataclasses.replace(ds, windows=ds.windows[~ds.windows["player_id"].isin(stop_players)], heldout=ds.heldout | stop_players)
@@ -437,6 +455,12 @@ def run_arm(*, tables: Path, fold_season: int, arm: str, seed: int, out: Path, e
     if future_weight > 0:
         # D-070: the auxiliary "future" target (later professional production) for training units; never for held-out players.
         ds = dataclasses.replace(ds, future=future_targets(tab, fold, ds.train_units, ds.heldout | stop_players, row_guard=row_guard))
+    # Memory (2026-11-20): nothing below reads the games frame (the store holds every array the model uses); releasing it and
+    # the index cuts a training's footprint from about 18 GB to a few GB, which is what limits how many fits run at once.
+    del index
+    tab["games"] = None
+    gc.collect()
+    _status("fitting")          # the table-loading memory peak is over: pooled lanes release their loading lock here
     train, stop = _examples_by_season(ds, train_max_season=fold_season - 2, stop_season=fold_season - 1, use_windows=(arm in RECON_ARMS),
                                       stop_players=None if cross_stop is None else stop_players)
     recon_holdout, recon_test = None, []
@@ -448,7 +472,7 @@ def run_arm(*, tables: Path, fold_season: int, arm: str, seed: int, out: Path, e
                                        "are scored after training: later international/national play -> known NCAA season",
                          "scope": ("supervised-label holdout (D-095): the players' games still enter the fold's normalization "
                                    "statistics and, for pretraining arms, the pool; not a complete player holdout")}
-    shuffle_info = shuffle_reconstruction_targets(train, ds.train_units, np.random.default_rng(seed + 7)) if arm == "C_shuf" else None
+    shuffle_info = shuffle_reconstruction_targets(train, ds.train_units, np.random.default_rng(seed + 7)) if arm in SHUFFLE_ARMS else None
     forward_examples = [e for e in train if e.direction == "-"]
     recon_examples = [e for e in train if e.direction == "+"]
     # Realized first-season mass share per direction (D-062 bookkeeping; the registered rule gives 1/2 forward by construction).
@@ -486,7 +510,8 @@ def run_arm(*, tables: Path, fold_season: int, arm: str, seed: int, out: Path, e
         tower = ReferenceTower(vocab_sizes, static_sizes, base_model.reference(), n_context=len(CONTEXT_FIELDS),
                                n_fields=n_fields, n_static=n_static, width=width, hidden=hidden, direction_film=direction_film,
                                future_head=future_weight > 0, head_hidden=head_hidden, attention_pool=attention_pool,
-                               static_branch=static_branch)
+                               static_branch=static_branch, volume_law=volume_law, summary_channel=summary_channel,
+                               eb_shooting=eb_shooting, linked_law=linked_law, conditional_law=conditional_law)
         # D-095: the cache key is the digest of the pool's full contract (data, preprocessing, held-out players,
         # exclusions, row policy, architecture, recipe, code), so B, C and C_shuf share a checkpoint only when it is
         # genuinely the same pretraining; anything else builds its own. Pre-D-095 checkpoints (pool_{fold}_{seed}.pt)
@@ -518,7 +543,9 @@ def run_arm(*, tables: Path, fold_season: int, arm: str, seed: int, out: Path, e
     else:
         tower = (ReferenceTower(vocab_sizes, static_sizes, base_model.reference(), n_fields=n_fields, n_static=n_static, width=width, hidden=hidden,
                                 direction_film=direction_film, future_head=future_weight > 0, head_hidden=head_hidden,
-                                attention_pool=attention_pool, static_branch=static_branch) if model_kind == "tower"
+                                attention_pool=attention_pool, static_branch=static_branch, volume_law=volume_law,
+                                summary_channel=summary_channel, eb_shooting=eb_shooting, linked_law=linked_law,
+                                conditional_law=conditional_law) if model_kind == "tower"
                  else AggregateBaseline(vocab_sizes, static_sizes, base_model.reference(), n_fields=n_fields, n_static=n_static))
     # Distillation from cross-fitted teachers (D-109/D-110): targets are validated against this run's fold, cutoff, tables and
     # feature schema and indexed by outcome; the per-teacher alignments are training-only parameters.
@@ -744,7 +771,7 @@ def run_arm(*, tables: Path, fold_season: int, arm: str, seed: int, out: Path, e
         state_dict=best_state, feature_schema={**fs.describe(), "missing_game_fields": list(store.missing_fields)},
         vocab=store.vocab, static_vocab=ds.static_vocab, normalizer=ds.normalizer, row_guard=bool(row_guard),
         seasons={"fold": fold_season, "train_through": fold_season - 2, "stop": fold_season - 1, "protocol_test": protocol_test,
-                 "deploy": bool(deploy), "cross_stop": cross_stop},
+                 "deploy": bool(deploy), "cross_stop": cross_stop, "cross_stop_folds": int(cross_stop_folds)},
         tables_manifest={"payload_sha256": tab["manifest"].get("payload_sha256"),
                          "tables": {k: v["sha256"] for k, v in tab["manifest"]["tables"].items()}},
         data_policy={"normalizer_exclusion": True, "post_first_season_logs_excluded": bool(exclude_post_first_season_logs),

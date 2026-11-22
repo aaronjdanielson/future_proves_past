@@ -63,9 +63,19 @@ MAPPING_VERSION = "season-map-v2/cluster-majority-v1"
 # latest pre-game rolling international RAPM snapshot. Sources without a value carry NaN (masked on the feature side).
 TEAM_TOTAL_COLUMNS = ["team_fga", "team_fta", "team_tov", "team_ast", "team_reb", "team_poss"]
 TEAM_TOTAL_RENAMES = {"FGA": "team_fga", "FTA": "team_fta", "TOV": "team_tov", "AST": "team_ast", "REB": "team_reb", "POSS": "team_poss"}
-ROLE_COLUMNS = ["usage_game", "pts_share", "fga_share", "ast_share", "reb_share", "tov_share", "min_rank_on_team", "n_team_contributors"]
+# D-138: each major statistic's share of the team's recorded total (for rebounds: of the rebounds available to the team,
+# own plus the opponent's opposite kind) divided by the player's share of the team's recorded minutes
+REL_SHARE_STATS = ["pts", "a2", "a3", "af", "orb", "drb", "ast", "stl", "blk", "tov", "pf"]
+REL_SHARE_COLUMNS = [f"rel_{c}" for c in REL_SHARE_STATS]
+# D-138 (user: "an absolute team share … they measure different concepts … both important"): the plain share of the team's
+# recorded total (rebounds: of the team's own rebounds), and the share of the team's recorded minutes
+ABS_SHARE_COLUMNS = ["min_share", *[f"abs_{c}" for c in REL_SHARE_STATS]]
+ROLE_COLUMNS = ["usage_game", "pts_share", "fga_share", "ast_share", "reb_share", "tov_share", "min_rank_on_team", "n_team_contributors", *ABS_SHARE_COLUMNS, *REL_SHARE_COLUMNS]
 RAPM_GAME_COLUMNS = ["rapm_orapm", "rapm_drapm", "rapm_off_equiv", "rapm_snapshot_age_days"]
 LEAGUE_STRENGTH_COLUMNS = ["league_strength"]      # D-100: the league on the cross-league RAPM scale, prior season
+# D-146: the dated international RAPM, latest weekly rating strictly before the game (league-relative orapm/drapm, the sd of
+# its error, recency-weighted possessions, its age, and the league's levels within its fit group)
+DATED_RAPM_COLUMNS = ["drapm_o", "drapm_d", "drapm_sd", "drapm_poss", "drapm_age_days", "drapm_off_level", "drapm_def_level"]
 GAME_COLUMNS = [
     "record_id", "source", "player_id", "game_id", "date", "release_date", "season", "season_method",
     "original_label", "provider_season_id", "label_agrees_with_bucket", "mapping_version",
@@ -83,6 +93,7 @@ GAME_COLUMNS = [
     "opp_adj_o_sd", "opp_adj_d_sd", "opp_prior_adj_o_sd", "opp_prior_adj_d_sd", "team_adj_o_sd", "team_adj_d_sd",
     *TEAM_TOTAL_COLUMNS, *ROLE_COLUMNS, *RAPM_GAME_COLUMNS,                       # D-065 (tables v11)
     *LEAGUE_STRENGTH_COLUMNS,                                                     # D-100 (tables v17)
+    *DATED_RAPM_COLUMNS,                                                          # D-146 (tables v21)
 ]
 STRENGTH_SD = ["adj_o_sd", "adj_d_sd"]
 
@@ -174,6 +185,97 @@ def cluster_periods(dates, *, gap_days: int = GAP_DAYS) -> pd.DataFrame:
     out = frame.groupby("season").agg(start=("date", "min"), end=("date", "max"), majority_share=("majority_share", "min"),
                                       guard=("guard", "max")).reset_index()
     return out
+
+
+PROVIDER_DERIVATION = "provider_season"
+CLUSTER_DERIVATION = "date_cluster_gap60_majority_guarded"
+
+
+def resolve_intl_seasons(team: pd.DataFrame, provider: pd.DataFrame | None, *, gap_days: int = GAP_DAYS):
+    """D-144: the competition season of every international team-game row, and the competition periods.
+
+    1. A game listed in ``provider`` (the provider's season per GameID, from its season-specific schedule pages) takes that
+       season: method ``provider_identifier``. Each provider season's period runs from its first to its last game; no
+       overlong guard, since the provider defines the season.
+    2. A game the provider does not list but whose date falls inside one of its league's provider periods takes that season:
+       ``provider_period``.
+    3. Every other game keeps the D-016 date clustering and the D-028 guard: ``competition_period``, else the 1 August
+       rollover, ``fallback_rollover``. A cluster whose label equals one of the league's provider seasons is folded into
+       that period (one period per league and season).
+    Without ``provider`` the result equals the pre-D-144 resolver. Returns (team with season, season_method and
+    provider_season_id_pv, periods with a derivation column)."""
+    team = team.copy()
+    team["Date"] = pd.to_datetime(team["Date"])
+    if provider is not None and len(provider):
+        pv = provider.dropna(subset=["season"]).drop_duplicates("GameID").copy()
+        # a game the provider lists on a season page is confirmed; one the hub dated into the single season spanning it
+        # (Method 'date_within_season') counts as inside a provider period
+        pv["pv_listed"] = (pv["method"].astype(str) != "date_within_season") if "method" in pv else True
+        pv = pv[["GameID", "season", "provider_season_id", "pv_listed"]].rename(columns={"season": "pv_season", "provider_season_id": "provider_season_id_pv"})
+        team = team.merge(pv, on="GameID", how="left")
+    else:
+        team["pv_season"], team["provider_season_id_pv"], team["pv_listed"] = np.nan, np.nan, False
+    has_pv = team["pv_season"].notna().to_numpy()
+    listed = has_pv & team["pv_listed"].fillna(False).astype(bool).to_numpy()
+    cols = ["season", "start", "end", "majority_share", "guard", "competition_id", "derivation"]
+    if has_pv.any():
+        pp = team[has_pv].groupby(["LeagueID", "pv_season"])["Date"].agg(["min", "max"]).reset_index()
+        pv_periods = pd.DataFrame({"season": pp["pv_season"].astype("int64").to_numpy(), "start": pp["min"].dt.normalize().to_numpy(),
+                                   "end": pp["max"].dt.normalize().to_numpy(), "majority_share": 1.0, "guard": "",
+                                   "competition_id": pp["LeagueID"].to_numpy(), "derivation": PROVIDER_DERIVATION})
+    else:
+        pv_periods = pd.DataFrame(columns=cols)
+    season = np.full(len(team), -1, dtype="int64")
+    method = np.full(len(team), "", dtype=object)
+    season[has_pv] = team.loc[has_pv, "pv_season"].astype("int64").to_numpy()
+    method[has_pv] = np.where(listed[has_pv], "provider_identifier", "provider_period")
+    rest = season < 0
+    if rest.any() and len(pv_periods):
+        inside = assign_by_periods(team.loc[rest, "Date"], team.loc[rest, "LeagueID"], pv_periods).to_numpy()
+        idx = np.flatnonzero(rest)
+        season[idx[inside >= 0]] = inside[inside >= 0]
+        method[idx[inside >= 0]] = "provider_period"
+    rest = season < 0
+    cl_parts = []
+    if rest.any():
+        for league_id, group in team[rest].groupby("LeagueID"):
+            p = cluster_periods(group["Date"], gap_days=gap_days)
+            p["competition_id"] = league_id
+            p["derivation"] = CLUSTER_DERIVATION
+            cl_parts.append(p)
+    clusters = pd.concat(cl_parts, ignore_index=True) if cl_parts else pd.DataFrame(columns=cols)
+    if rest.any() and len(clusters):
+        got = assign_by_periods(team.loc[rest, "Date"], team.loc[rest, "LeagueID"], clusters).to_numpy()
+        idx = np.flatnonzero(rest)
+        season[idx[got >= 0]] = got[got >= 0]
+        method[idx[got >= 0]] = "competition_period"
+    left = season < 0
+    if left.any():
+        season[left] = end_year_label(team.loc[left, "Date"]).to_numpy()
+        method[left] = "fallback_rollover"
+    team["season"], team["season_method"] = season, method
+    periods = pd.concat([x for x in (pv_periods, clusters) if len(x)], ignore_index=True) if (len(pv_periods) or len(clusters)) else pd.DataFrame(columns=cols)
+    if len(pv_periods) and len(clusters):
+        # one period per (league, season): a fallback cluster carrying a provider season's label widens that period
+        key = ["competition_id", "season"]
+        is_pv = (periods["derivation"] == PROVIDER_DERIVATION).to_numpy()
+        pv_keys = set(map(tuple, periods.loc[is_pv, key].astype("int64").to_numpy().tolist()))
+        clash = (~is_pv) & np.array([tuple(r) in pv_keys for r in periods[key].astype("int64").to_numpy().tolist()], dtype=bool)
+        if clash.any():
+            agg = periods[is_pv | clash].groupby(key).agg(start=("start", "min"), end=("end", "max")).reset_index()
+            agg["majority_share"], agg["guard"], agg["derivation"] = 1.0, "", PROVIDER_DERIVATION
+            periods = pd.concat([agg, periods[~is_pv & ~clash]], ignore_index=True)
+    return team, periods[cols]
+
+
+def drop_stale(frame: pd.DataFrame | None, stale: set | None, league_col: str, season_col: str) -> pd.DataFrame | None:
+    """D-144: rows of a league-season-keyed store (team ratings, league shifts) whose (league, season) is in ``stale``
+    removed, so the join leaves them missing instead of attaching a rating fitted on other games or dated too early."""
+    if frame is None or not stale:
+        return frame
+    keys = list(zip(pd.to_numeric(frame[league_col], errors="coerce"), pd.to_numeric(frame[season_col], errors="coerce")))
+    keep = np.array([(int(a), int(b)) not in stale if pd.notna(a) and pd.notna(b) else True for a, b in keys], dtype=bool)
+    return frame[keep]
 
 
 def assign_by_periods(dates: pd.Series, keys: pd.Series, periods: pd.DataFrame) -> pd.Series:
@@ -288,27 +390,26 @@ def _finish(frame: pd.DataFrame, lag_days: int) -> pd.DataFrame:
 # International club and youth competitions
 # --------------------------------------------------------------------------- #
 
-def build_intl_games(stores: Stores, *, lag_days: int, gap_days: int):
+def build_intl_games(stores: Stores, *, lag_days: int, gap_days: int, intl_ratings_refit: bool = False,
+                     intl_shifts_refit: bool = False):
     leagues = stores.intl_leagues()
     team = stores.intl_team_games()
     team["Date"] = pd.to_datetime(team["Date"])
-    # Competition periods from clustered dates, labelled at cluster start.
-    periods = []
-    for league_id, group in team.groupby("LeagueID"):
-        p = cluster_periods(group["Date"], gap_days=gap_days)
-        p["competition_id"] = league_id
-        periods.append(p)
-    periods = pd.concat(periods, ignore_index=True)
+    # D-144: the provider's season per game where the hub has it (intl.game_seasons), else the D-016 inferred competition
+    # period with the D-028 guard, else the audited rollover fallback; without the table this is the pre-D-144 resolver.
+    team, periods = resolve_intl_seasons(team, stores.intl_game_seasons(), gap_days=gap_days)
     periods["source"] = "intl"
-    # One resolver (D-016 order): no per-game provider identifier exists, so every row is assigned by the
-    # inferred competition period; rows outside every period take the audited fallback. Agreement with
-    # the upstream June-1 bucket and the canonical season id are attached as audit columns, not methods.
-    clustered = assign_by_periods(team["Date"], team["LeagueID"], periods)
-    team["season"] = np.where(clustered >= 0, clustered, end_year_label(team["Date"])).astype("int64")
-    team["season_method"] = np.where(clustered < 0, "fallback_rollover", "competition_period")
     team["label_agrees_with_bucket"] = team["season"] == team["Season"]
     canonical = stores.intl_league_seasons().rename(columns={"season_end_year": "season"})
     team = team.merge(canonical[["LeagueID", "season", "provider_season_id"]], on=["LeagueID", "season"], how="left")
+    team["provider_season_id"] = team["provider_season_id_pv"].where(team["provider_season_id_pv"].notna(), team["provider_season_id"])
+    team = team.drop(columns=["pv_season", "provider_season_id_pv", "pv_listed"])
+    # D-144 (2): ratings and league shifts fitted on the old June-1 buckets are stale for every league-season the hub's
+    # season repair touched; each is removed (left missing) unless the build is told that its spoke was refitted
+    # (kenpom's team ratings and intl_approx_rapm's shifts are separate spokes, refitted separately).
+    repaired = stores.intl_stale_league_seasons()
+    stale = None if intl_ratings_refit else repaired
+    stale_shifts = None if intl_shifts_refit else repaired
     # Regulation and overtime from team minutes.
     regulation = team.groupby("LeagueID")["Minutes"].apply(regulation_from_minutes).rename("regulation_minutes")
     team = team.merge(regulation, left_on="LeagueID", right_index=True, how="left")
@@ -319,7 +420,7 @@ def build_intl_games(stores: Stores, *, lag_days: int, gap_days: int):
     bucket_end = stores.intl_bucket_periods().rename(columns={"end_date": "bucket_end"})
     bucket_end["bucket_end"] = pd.to_datetime(bucket_end["bucket_end"])
     bucket_end = bucket_end[["LeagueID", "Season", "bucket_end"]]
-    team = _attach_intl_strength(team, stores.intl_ratings(), bucket_end, lag_days)
+    team = _attach_intl_strength(team, drop_stale(stores.intl_ratings(), stale, "league_id", "season"), bucket_end, lag_days)
     team = _attach_team_history(team, stores.intl_team_history(), leagues, bucket_end, lag_days)
     team["opp_strength_source"] = np.select(
         [team["opp_adj_o"].notna(), team["opp_prior_adj_o"].notna(), team["opp_hist_winpct"].notna()],
@@ -352,8 +453,12 @@ def build_intl_games(stores: Stores, *, lag_days: int, gap_days: int):
         out[col] = frame[col]
     out = pd.concat([out, fiba_counts(frame), _team_totals(frame)], axis=1)
     out = attach_rolling_rapm(attach_role_fields(out), stores.intl_rapm_rolling())      # D-065 usage and RAPM blocks
-    out = attach_league_strength(out, stores.league_calibration_shifts())             # D-100 league strength
+    out = attach_dated_rapm(out, stores.intl_rapm_dated())                              # D-146 dated international RAPM
+    out = attach_league_strength(out, drop_stale(stores.league_calibration_shifts(), stale_shifts, "league_id", "season"))   # D-100; D-144 mask
     games = _finish(out, lag_days)
+    games.attrs["stale_intl_league_seasons"] = None if repaired is None else len(repaired)        # D-144 audit
+    games.attrs["intl_ratings_refit"] = bool(intl_ratings_refit)
+    games.attrs["intl_shifts_refit"] = bool(intl_shifts_refit)
     # Where each starter flag came from (D-063), for the build audit: page value, listing order, or none.
     games.attrs["starter_source"] = (frame["starter_source"].map(STARTER_SOURCE).value_counts().to_dict()
                                      if "starter_source" in frame else {})
@@ -597,6 +702,30 @@ def attach_role_fields(games: pd.DataFrame) -> pd.DataFrame:
     played = minutes.where(minutes > 0)
     g["min_rank_on_team"] = played.groupby(keys).rank(ascending=False, method="min")
     g["n_team_contributors"] = (minutes > 0).astype("float64").groupby(keys).transform("sum")
+    # D-138: per statistic, (player / team) over (player minutes / team minutes), both team totals summed over the team's
+    # recorded lines of that game so numerator and denominator come from the same lines. 1 = his per-minute share of the
+    # team's production equals his share of its minutes. Missing when he played under a minute or the team total is zero;
+    # clipped at 10.
+    lines_minutes = minutes.where(minutes > 0, 0.0).groupby(keys).transform("sum")
+    min_share = (minutes / lines_minutes.where(lines_minutes > 0)).where(minutes >= 1.0)
+    # Rebounds (user, 2026-11-17: "the share of rebounds while on the court = # rebounds / (minute or possession share) *
+    # total rebounds"): the denominator is the rebounds available — offensive: the team's offensive plus the opponent's
+    # defensive rebounds; defensive: the team's defensive plus the opponent's offensive — taken from the opponent's lines in
+    # the same game; missing when the game does not have exactly two teams with lines. Minutes share stands in for
+    # possession share (both teams play the same possessions, and possessions on the floor are not in box scores).
+    team_orb = num("orb").fillna(0.0).groupby(keys).transform("sum"); team_drb = num("drb").fillna(0.0).groupby(keys).transform("sum")
+    game = g["game_id"]
+    game_orb = num("orb").fillna(0.0).groupby(game).transform("sum"); game_drb = num("drb").fillna(0.0).groupby(game).transform("sum")
+    n_teams = g.groupby("game_id")["team_id"].transform("nunique")
+    two = n_teams == 2
+    available = {"orb": (team_orb + (game_drb - team_drb)).where(two), "drb": (team_drb + (game_orb - team_orb)).where(two)}
+    g["min_share"] = (minutes / lines_minutes.where(lines_minutes > 0)).where(minutes > 0).clip(lower=0.0, upper=1.0)
+    for stat, col in zip(REL_SHARE_STATS, REL_SHARE_COLUMNS):
+        x = num(stat)
+        team_x = x.fillna(0.0).groupby(keys).transform("sum")
+        g[f"abs_{stat}"] = (x / team_x.where(team_x > 0)).where(minutes > 0).clip(lower=0.0, upper=1.0)      # absolute share
+        total = available[stat] if stat in available else team_x
+        g[col] = ((x / total.where(total > 0)) / min_share).clip(lower=0.0, upper=10.0)                     # relative to minutes
     return g
 
 
@@ -627,6 +756,47 @@ def attach_rolling_rapm(games: pd.DataFrame, rolling: pd.DataFrame | None) -> pd
     games.iloc[rows, games.columns.get_loc("rapm_drapm")] = merged.loc[hit, "drapm"].to_numpy()
     games.iloc[rows, games.columns.get_loc("rapm_off_equiv")] = merged.loc[hit, "off_equiv"].to_numpy()
     games.iloc[rows, games.columns.get_loc("rapm_snapshot_age_days")] = (merged.loc[hit, "date"] - merged.loc[hit, "cutoff_date"]).dt.days.to_numpy().astype(float)
+    return games
+
+
+def attach_dated_rapm(games: pd.DataFrame, dated) -> pd.DataFrame:
+    """D-146: per international game row, the player's latest dated RAPM in the game's league dated strictly before the game
+    (a row dated D uses games dated <= D and is usable from D + 1), with the league's fit-group levels at that row's date.
+    ``dated`` is (ratings, levels, run) from ``Stores.intl_rapm_dated``; rows without an earlier rating stay missing."""
+    for c in DATED_RAPM_COLUMNS:
+        games[c] = np.nan
+    if dated is None or len(games) == 0:
+        return games
+    r, levels = dated[0], dated[1]
+    if r is None or len(r) == 0:
+        return games
+    r = r.copy()
+    r["rdate"] = pd.to_datetime(r["date"], errors="coerce")
+    r = r.dropna(subset=["rdate", "player_id", "league_id"]).astype({"player_id": "int64", "league_id": "int64"})
+    if levels is not None and len(levels):
+        lv = levels.copy()
+        lv["rdate"] = pd.to_datetime(lv["date"], errors="coerce")
+        lv = lv.astype({"league_id": "int64"})[["league_id", "rdate", "off_level", "def_level"]].drop_duplicates(["league_id", "rdate"])
+        r = r.merge(lv, on=["league_id", "rdate"], how="left")
+    else:
+        r["off_level"] = r["def_level"] = np.nan
+    left = pd.DataFrame({"row": np.arange(len(games)), "player_id": pd.to_numeric(games["player_id"], errors="coerce"),
+                         "league_id": pd.to_numeric(games["competition_id"], errors="coerce"),
+                         "date": pd.to_datetime(games["date"], errors="coerce")})
+    intl = (games["source"] == "intl").to_numpy() if "source" in games else np.ones(len(games), dtype=bool)
+    left = left[intl].dropna().astype({"player_id": "int64", "league_id": "int64"})
+    if left.empty:
+        return games
+    right = r.sort_values("rdate")[["player_id", "league_id", "rdate", "orapm", "drapm", "rapm_sd", "eff_poss", "off_level", "def_level"]]
+    merged = pd.merge_asof(left.sort_values("date"), right, left_on="date", right_on="rdate", by=["player_id", "league_id"],
+                           allow_exact_matches=False, direction="backward")
+    hit = merged["rdate"].notna()
+    rows = merged.loc[hit, "row"].to_numpy()
+    values = {"drapm_o": merged.loc[hit, "orapm"], "drapm_d": merged.loc[hit, "drapm"], "drapm_sd": merged.loc[hit, "rapm_sd"],
+              "drapm_poss": merged.loc[hit, "eff_poss"], "drapm_age_days": (merged.loc[hit, "date"] - merged.loc[hit, "rdate"]).dt.days,
+              "drapm_off_level": merged.loc[hit, "off_level"], "drapm_def_level": merged.loc[hit, "def_level"]}
+    for c, v in values.items():
+        games.iloc[rows, games.columns.get_loc(c)] = v.to_numpy(dtype="float64")
     return games
 
 
@@ -815,12 +985,67 @@ def attach_unit_blocks(units: pd.DataFrame, aux: dict) -> pd.DataFrame:
     return units
 
 
+# D-139: season summaries as model inputs (paper sec:summary; IMPLEMENTATION_PLAN 2.2): one record per player, season and
+# kind, used only where no game logs cover the period. Kinds: lower-division seasons (every one, not only the last),
+# Division I seasons without any game row, and international league-seasons without any box score (portal only).
+SUMMARY_COUNTS = ["GP", "GS", "MIN", "PTS", "FGM", "FGA", "FG3M", "FG3A", "FTM", "FTA", "TRB", "AST", "STL", "BLK", "TOV", "PF"]
+SUMMARY_LEVELS = ("LOWER", "D1", "INTL")
+SUMMARY_END = {"LOWER": "04-30", "D1": "04-30", "INTL": "06-30"}      # conventional season ends (D-066); released the next day
+
+
+def season_summaries_table(stores: Stores, games: pd.DataFrame, lower_lines: pd.DataFrame | None) -> pd.DataFrame | None:
+    """The ``season_summaries`` table: counts, level, competition, period end and release date (end + 1 day, A1)."""
+    parts = []
+    if lower_lines is not None and len(lower_lines):
+        p = lower_lines[["player_id", "season"] + [c for c in SUMMARY_COUNTS if c in lower_lines.columns]].copy()
+        p["level"], p["competition_id"] = "LOWER", -1
+        parts.append(p)
+    lines = stores.college_season_lines()
+    if lines is not None and len(lines):
+        d1 = lines[lines["level"].astype(str) == "D1"].copy()
+        have = games.loc[games["source"] == "ncaa", ["player_id", "season"]].drop_duplicates()
+        d1 = d1.merge(have.assign(_has=1), on=["player_id", "season"], how="left")
+        d1 = d1[d1["_has"].isna()]
+        if len(d1):
+            d1 = d1.groupby(["player_id", "season"], as_index=False)[[c for c in SUMMARY_COUNTS if c in d1.columns]].sum(min_count=1)
+            d1["level"], d1["competition_id"] = "D1", -2
+            parts.append(d1)
+    intl = stores.intl_season_totals_uncovered() if hasattr(stores, "intl_season_totals_uncovered") else None
+    if intl is not None and len(intl):
+        i = intl.rename(columns={"league_id": "competition_id"}).copy()
+        i["level"] = "INTL"
+        parts.append(i)
+    if not parts:
+        return None
+    out = pd.concat(parts, ignore_index=True)
+    for c in SUMMARY_COUNTS:
+        out[c] = pd.to_numeric(out[c], errors="coerce").astype("float64") if c in out else np.nan
+    out = out[(out["GP"].fillna(0) > 0) & (out["MIN"].fillna(0) > 0)].copy()
+    out["league_strength"] = np.nan
+    shifts = stores.league_calibration_shifts()
+    if shifts is not None and len(shifts):
+        sh = shifts.assign(season=shifts["season"].astype("int64") + 1)[["league_id", "season", "shift"]]   # the prior season's shift
+        m = out[["competition_id", "season"]].merge(sh.rename(columns={"league_id": "competition_id"}), on=["competition_id", "season"], how="left")
+        out["league_strength"] = np.where(out["level"].to_numpy() == "INTL", -m["shift"].to_numpy(dtype="float64"), np.nan)
+    out["season"] = out["season"].astype("int64"); out["player_id"] = out["player_id"].astype("int64")
+    out["competition_id"] = out["competition_id"].astype("int64")
+    out["period_end"] = pd.to_datetime(out["season"].astype(str) + "-" + out["level"].map(SUMMARY_END))
+    out["release_date"] = out["period_end"] + pd.Timedelta(days=1)
+    out["channel"] = np.where(out["level"] == "INTL", "intl", "ncaa")
+    out = out.sort_values(["player_id", "period_end", "level", "competition_id"]).reset_index(drop=True)
+    out["summary_id"] = ("S:" + out["level"] + ":" + out["player_id"].astype(str) + ":" + out["season"].astype(str) + ":" + out["competition_id"].astype(str))
+    return out[["summary_id", "player_id", "season", "level", "competition_id", "channel", "period_end", "release_date"] + SUMMARY_COUNTS + ["league_strength"]]
+
+
 # D-101: the player's last lower-division season (D2, D3, JUCO/NAIA/other) before his first D1 season, from RealGM's
 # player Summary pages. Static, first-year units only (a later D1 season has D1 history); no known flag, because in the
 # 2014–15 to 2020–21 seasons, when RealGM filled only part of these lines, the filled ones belong to players who went on
 # to play somewhat more (D-101); a missing line is masked like any missing input.
 LOWER_DIV_COLUMNS = ["ld_gap", "ld_seasons", "ld_gp", "ld_mpg", "ld_gs_share", "ld_pts40", "ld_trb40", "ld_ast40",
-                     "ld_stlblk40", "ld_tov40", "ld_fga40", "ld_fg3a_share", "ld_fta_rate", "ld_ts"]
+                     "ld_stlblk40", "ld_tov40", "ld_fga40", "ld_fg3a_share", "ld_fta_rate", "ld_ts",
+                     # D-133: the season's own shooting record, percentages shrunk toward fixed rates (not estimated from data)
+                     "ld_fg3a", "ld_fg3_pct", "ld_fta", "ld_ft_pct"]
+LD_SHRINK = {"fg3": (100.0, 0.35), "ft": (30.0, 0.70)}     # D-133: (prior attempts, prior rate); near the lines' pooled rates
 LOWER_DIV_COUNTS = ["GP", "GS", "MIN", "FGM", "FGA", "FG3M", "FG3A", "FTM", "FTA", "TRB", "AST", "STL", "BLK", "TOV", "PF", "PTS"]
 LOWER_DIV_LEVELS = ("D2", "D3", "JUCO", "OTHER")
 LOWER_DIV_MIN_MINUTES = 40          # per-40 and shooting rates need at least this many minutes
@@ -970,6 +1195,13 @@ def attach_lower_division(units: pd.DataFrame, lines: pd.DataFrame | None) -> pd
         "ld_fg3a_share": (last["FG3A"] / fga).where(rated & (fga > 0)),
         "ld_fta_rate": (last["FTA"] / fga).where(rated & (fga > 0)),
         "ld_ts": (last["PTS"] / (2.0 * shots)).where(rated & (shots > 0)),
+        # D-133: attempts and shrunk percentages, so the network sees the record and how much of it there is
+        "ld_fg3a": last["FG3A"].astype("float64").where(rated),
+        "ld_fg3_pct": ((last["FG3M"].astype("float64") + LD_SHRINK["fg3"][0] * LD_SHRINK["fg3"][1])
+                       / (last["FG3A"].astype("float64") + LD_SHRINK["fg3"][0])).where(rated),
+        "ld_fta": last["FTA"].astype("float64").where(rated),
+        "ld_ft_pct": ((last["FTM"].astype("float64") + LD_SHRINK["ft"][0] * LD_SHRINK["ft"][1])
+                      / (last["FTA"].astype("float64") + LD_SHRINK["ft"][0])).where(rated),
     }
     rows = last.index.to_numpy()
     for c in LOWER_DIV_COLUMNS:
@@ -1354,8 +1586,10 @@ def _showcase_profile(units: pd.DataFrame, games: pd.DataFrame) -> pd.DataFrame:
 # Driver
 # --------------------------------------------------------------------------- #
 
-def build_tables(stores: Stores, *, seasons=(2003, 2026), lag_days: int = 1, gap_days: int = GAP_DAYS) -> dict:
-    intl, intl_periods = build_intl_games(stores, lag_days=lag_days, gap_days=gap_days)
+def build_tables(stores: Stores, *, seasons=(2003, 2026), lag_days: int = 1, gap_days: int = GAP_DAYS,
+                 intl_ratings_refit: bool = False, intl_shifts_refit: bool = False) -> dict:
+    intl, intl_periods = build_intl_games(stores, lag_days=lag_days, gap_days=gap_days, intl_ratings_refit=intl_ratings_refit,
+                                          intl_shifts_refit=intl_shifts_refit)
     national, national_periods = build_tournament_games(stores, "national", lag_days=lag_days)
     events, events_periods = build_tournament_games(stores, "events", lag_days=lag_days)
     ncaa, ncaa_periods, team_games = build_ncaa_games(stores, lag_days=lag_days)
@@ -1367,14 +1601,15 @@ def build_tables(stores: Stores, *, seasons=(2003, 2026), lag_days: int = 1, gap
                         ignore_index=True)
     periods["majority_share"] = periods.get("majority_share", pd.Series(np.nan, index=periods.index)).fillna(1.0)
     periods["guard"] = periods.get("guard", pd.Series("", index=periods.index)).fillna("")
-    periods["derivation"] = np.where(periods["source"] == "intl", "date_cluster_gap60_majority_guarded", "edition_or_provider")
+    base = pd.Series(np.where(periods["source"] == "intl", CLUSTER_DERIVATION, "edition_or_provider"), index=periods.index)
+    periods["derivation"] = periods["derivation"].fillna(base) if "derivation" in periods else base      # D-144 keeps provider seasons
     periods = periods[["source", "competition_id", "competition", "season", "start", "end", "majority_share", "guard", "derivation"]]
     # Season provenance per game (D-028): an inferred period is never independently verified evidence,
     # and a period the guard could not resolve is marked so folds can exclude it from nested windows.
     flags = periods[["source", "competition_id", "season", "guard"]].rename(columns={"guard": "season_guard"})
     games = games.merge(flags, on=["source", "competition_id", "season"], how="left")
     games["season_guard"] = games["season_guard"].fillna("")
-    games["season_verified"] = games["source"] != "intl"          # NCAA labels and dated editions; inferred periods are not
+    games["season_verified"] = (games["source"] != "intl") | (games["season_method"] == "provider_identifier")   # D-144: provider seasons are verified
     # D-065 auxiliary tables (written alongside the tables so the deployment forecast attaches the same blocks).
     aux = {name: table for name, table in (("player_prior_league", prior_league_table(stores)),
                                            ("destination_context", destination_context(stores, seasons)),
@@ -1404,6 +1639,13 @@ def build_tables(stores: Stores, *, seasons=(2003, 2026), lag_days: int = 1, gap
         "intl_relabelled_by_competition": relabelled["competition"].value_counts().head(25).to_dict(),
         "intl_relabelled_pairs": {f"{int(a)}->{int(b)}": int(n) for (a, b), n in relabelled.groupby(["original_label", "season"]).size().items()},
         "provider_season_id_attached_share": float(games.loc[games["source"] == "intl", "provider_season_id"].notna().mean()),
+        # D-144: how international seasons were resolved, and the stale-rating mask
+        "intl_season_method_rows": games.loc[games["source"] == "intl", "season_method"].value_counts().to_dict(),
+        "intl_unresolved_period_rows": int((games["season_guard"] == "overlong_merge_unresolved").sum()),
+        "intl_periods_by_derivation": intl_periods["derivation"].value_counts().to_dict() if "derivation" in intl_periods else {},
+        "stale_intl_league_seasons": intl.attrs.get("stale_intl_league_seasons"),
+        "intl_ratings_refit": intl.attrs.get("intl_ratings_refit"),
+        "intl_shifts_refit": intl.attrs.get("intl_shifts_refit"),
         "counts_invalid": int((~games["counts_valid"]).sum()),
         "overtime_certified_share_by_source": games.groupby("source")["overtime_certified"].mean().round(4).to_dict(),
         "ncaa_overtime_source": team_games["overtime_source"].value_counts().to_dict() if "overtime_source" in team_games else {},
@@ -1431,4 +1673,8 @@ def build_tables(stores: Stores, *, seasons=(2003, 2026), lag_days: int = 1, gap
         changed = units["role"].astype(object).to_numpy() != units["role_upstream"].astype(object).to_numpy()
         audit["role_normalized_to_freshman"] = {int(s): int(n) for s, n in units.loc[changed].groupby("season").size().items()}
     audit["feature_blocks"] = block_coverage(units, games)
+    summaries = season_summaries_table(stores, games, aux.get("lower_division_lines"))          # D-139
+    if summaries is not None:
+        aux["season_summaries"] = summaries
+        audit["season_summaries"] = {f"{lv}:{ch}": int(n) for (lv, ch), n in summaries.groupby(["level", "channel"]).size().items()}
     return {"games": games, "competition_periods": periods, "units": units, "players": players_table, "audit": audit, **aux}
