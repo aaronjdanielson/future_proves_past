@@ -109,7 +109,8 @@ def main(argv=None) -> int:
                        help="D-062: mass share of first-season units per direction (e.g. 0.5), also the early-stopping weighting; "
                             "'natural' keeps the base weights")
     train.add_argument("--feature-schema", choices=["auto", "v7", "v8", "v9", "v10"], default="auto",
-                       help="D-065: 'auto' = v8 when the tables carry recruit_status else v7 (the pre-D-065 rule); v9 adds --feature-blocks")
+                       help="'auto' = v10 (no provider class label; review 2026-11-27) with the production blocks when the tables carry "
+                            "them; v7-v9 read the after-the-fact class label and exist to replicate saved runs, so name them explicitly")
     train.add_argument("--feature-blocks", default=None,
                        help="v9 blocks, comma-separated (default: all): prior_league, usage, destination, intl_rapm, on3")
     train.add_argument("--cross-stop", type=int, default=None,
@@ -208,7 +209,14 @@ def main(argv=None) -> int:
                         help="D-095: report on tables whose digest differs from the run's training tables (recorded in the report)")
     args = parser.parse_args(argv)
     try:
-        spec = verify_specification(args.project)
+        # Review 2026-11-27 (finding 7): verify-spec and the table builder (which records the specification in the
+        # tables' manifest) need the research checkout's pinned files; every other command runs from a public clone or an
+        # installed package, with a warning and a record of the skipped verification. Present files are always checked.
+        strict = args.command in ("verify-spec", "build-tables")
+        spec = verify_specification(args.project, allow_missing=not strict)
+        if spec.get("skipped"):
+            print(f"fpp: warning: specification verification skipped; missing {', '.join(spec['missing'])} "
+                  f"under {Path(args.project).resolve()} (run from the research checkout for full verification)", file=sys.stderr)
         if args.command == "verify-spec":
             result = spec
         elif args.command == "audit-db":

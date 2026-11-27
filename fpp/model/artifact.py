@@ -29,8 +29,18 @@ def canonical_sha256(obj) -> str:
 
 
 def normalizer_sha256(n: F.Normalizer) -> str:
-    return canonical_sha256(b"".join(np.ascontiguousarray(a, dtype=np.float64).tobytes()
-                                     for a in (n.mu, n.sigma, n.static_mu, n.static_sigma)))
+    """Digest of the fitted statistics; the observed-field masks of robust fits (review 2026-11-27) enter only when present,
+    so the digest of every earlier normalizer is unchanged."""
+    arrays = [n.mu, n.sigma, n.static_mu, n.static_sigma]
+    masks = [m for m in (getattr(n, "observed", None), getattr(n, "static_observed", None)) if m is not None]
+    return canonical_sha256(b"".join(np.ascontiguousarray(a, dtype=np.float64).tobytes() for a in arrays + masks))
+
+
+def summary_normalizer_sha256(n) -> str | None:
+    if n is None:
+        return None
+    arrays = [n.mu, n.sigma] + ([n.observed] if getattr(n, "observed", None) is not None else [])
+    return canonical_sha256(b"".join(np.ascontiguousarray(a, dtype=np.float64).tobytes() for a in arrays))
 
 
 def code_sha256(*objects) -> dict:
@@ -70,6 +80,7 @@ class FittedModel:
     baseline_parameters: dict = field(default_factory=dict)
     code: dict = field(default_factory=dict)
     format: str = ARTIFACT_FORMAT
+    summary_normalizer: F.SummaryNormalizer | None = None   # D-139 summary statistics (review 2026-11-27); None = no summaries
 
     # ------------------------------------------------------------------ restore
     def schema(self) -> F.FeatureSchema:
@@ -105,8 +116,9 @@ class FittedModel:
         return tab["manifest"].get("payload_sha256") == self.tables_manifest.get("payload_sha256")
 
     def check_preprocessing(self, *, vocab: dict | None = None, static_vocab: dict | None = None,
-                            normalizer: F.Normalizer | None = None) -> None:
-        """Refuse a rebuilt vocabulary or normalizer that differs from the fitted one (D-095)."""
+                            normalizer: F.Normalizer | None = None, summary_normalizer=None) -> None:
+        """Refuse a rebuilt vocabulary or normalizer that differs from the fitted one (D-095). The summary statistics are
+        compared when the artifact carries them (artifacts written from 2026-11-27)."""
         problems = []
         if vocab is not None and canonical_sha256(vocab) != canonical_sha256(self.vocab):
             problems.append("game vocabulary")
@@ -114,6 +126,8 @@ class FittedModel:
             problems.append("static vocabulary")
         if normalizer is not None and normalizer_sha256(normalizer) != normalizer_sha256(self.normalizer):
             problems.append("normalizer")
+        if self.summary_normalizer is not None and summary_normalizer_sha256(summary_normalizer) != summary_normalizer_sha256(self.summary_normalizer):
+            problems.append("summary normalizer")
         if problems:
             raise ValueError("Rebuilt preprocessing differs from the fitted model's: " + ", ".join(problems))
 
@@ -126,7 +140,12 @@ def save_fitted_model(path: Path, fitted: FittedModel) -> str:
                "state_dict": {k: v.detach().cpu() for k, v in fitted.state_dict.items()},
                "feature_schema": fitted.feature_schema, "vocab": fitted.vocab, "static_vocab": fitted.static_vocab,
                # exact arrays, dtype kept (game statistics are float32), so a restored model is bit-identical
-               "normalizer": {k: np.array(getattr(n, k), copy=True) for k in ("mu", "sigma", "static_mu", "static_sigma")},
+               "normalizer": {k: np.array(getattr(n, k), copy=True) for k in ("mu", "sigma", "static_mu", "static_sigma", "observed", "static_observed")
+                              if getattr(n, k, None) is not None},
+               # Review 2026-11-27: a summary-enabled model restores its summary statistics instead of refitting them on new tables.
+               **({"summary_normalizer": {k: np.array(getattr(fitted.summary_normalizer, k), copy=True) for k in ("mu", "sigma", "observed")
+                                          if getattr(fitted.summary_normalizer, k, None) is not None}}
+                  if fitted.summary_normalizer is not None else {}),
                "row_guard": fitted.row_guard, "seasons": fitted.seasons, "tables_manifest": fitted.tables_manifest,
                "data_policy": fitted.data_policy, "conventions": fitted.conventions,
                "baseline_parameters": fitted.baseline_parameters, "code": fitted.code}
@@ -145,9 +164,14 @@ def load_fitted_model(path: Path, expected_sha256: str | None = None) -> FittedM
     if p.get("format") != ARTIFACT_FORMAT:
         raise ValueError(f"{path}: unknown artifact format {p.get('format')!r}")
     nz = p["normalizer"]
-    normalizer = F.Normalizer(*(np.asarray(nz[k]) for k in ("mu", "sigma", "static_mu", "static_sigma")))
+    normalizer = F.Normalizer(*(np.asarray(nz[k]) for k in ("mu", "sigma", "static_mu", "static_sigma")),
+                              **{k: np.asarray(nz[k]) for k in ("observed", "static_observed") if k in nz})
+    sz = p.get("summary_normalizer")
+    summary = None if sz is None else F.SummaryNormalizer(np.asarray(sz["mu"]), np.asarray(sz["sigma"]),
+                                                          np.asarray(sz["observed"]) if "observed" in sz else None)
     return FittedModel(model_kind=p["model_kind"], constructor=p["constructor"], state_dict=p["state_dict"],
                        feature_schema=p["feature_schema"], vocab=p["vocab"], static_vocab=p["static_vocab"],
                        normalizer=normalizer, row_guard=bool(p["row_guard"]), seasons=p["seasons"],
                        tables_manifest=p["tables_manifest"], data_policy=p["data_policy"], conventions=p["conventions"],
-                       baseline_parameters=p.get("baseline_parameters", {}), code=p.get("code", {}), format=p["format"])
+                       baseline_parameters=p.get("baseline_parameters", {}), code=p.get("code", {}), format=p["format"],
+                       summary_normalizer=summary)

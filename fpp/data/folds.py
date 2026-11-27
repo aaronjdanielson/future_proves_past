@@ -31,7 +31,7 @@ MAX_YEARS = 4
 @dataclass(frozen=True)
 class Fold:
     season: int
-    kind: str  # development | selection | test
+    kind: str  # development | selection | test | deployment
 
     @property
     def forecast_cutoff(self) -> pd.Timestamp:
@@ -110,7 +110,9 @@ def reconstruction_windows(unit, player_games: pd.DataFrame | None, fold: Fold, 
         if chosen.empty:
             continue
         start_k = max(lower, chosen["start"].iloc[0])
-        end_k = min(upper, chosen["end"].iloc[-1])
+        # The latest end among the chosen periods (review 2026-11-27): periods are ordered by start, and a period that
+        # starts later can end earlier than one before it, which made the first-k windows not nested in k.
+        end_k = min(upper, chosen["end"].max())
         sel = g[g["season"].isin(set(chosen["season"])) & (g["date"] >= start_k) & (g["date"] <= end_k)]
         if sel.empty:
             continue
@@ -142,7 +144,12 @@ def fold_membership(tables: dict, fold: Fold, *, test_cohort_players=frozenset()
     released = pd.to_datetime(eligible["release_date"]) <= fold.training_cutoff
     late_released = int((before & ~released).sum())
     train = eligible[before & released]
-    evaluate = eligible[eligible["season"] == fold.season]
+    if fold.kind == "deployment":
+        # Deployment (D-051; review 2026-11-27, finding 11): nothing is scored, so the evaluation set is empty and no
+        # exclusion is drawn from target-season labels, even when replayed on tables that already carry them.
+        evaluate = eligible.iloc[0:0]
+    else:
+        evaluate = eligible[eligible["season"] == fold.season]
     cohort_players = set(evaluate.loc[evaluate["intl_entrant"], "player_id"])
     heldout = cohort_players | set(test_cohort_players)
     train = train[~train["player_id"].isin(heldout)]

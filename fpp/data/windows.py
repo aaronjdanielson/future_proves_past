@@ -143,7 +143,7 @@ def build_windows(*, player_id, target_season, target_start, target_end,
         if not chosen:
             continue
         intended_start = max(lower, chosen[0].start)
-        intended_end = min(upper, chosen[-1].end)
+        intended_end = min(upper, max(p.end for p in chosen))   # latest end of the chosen periods: windows nest in k
         allowed = {p.season for p in chosen}
         gs = [g for g in eligible_g if g.season in allowed and intended_start <= g.date <= intended_end]
         ss = [s for s in eligible_s if s.season in allowed and intended_start <= s.period_start and s.period_end <= intended_end]

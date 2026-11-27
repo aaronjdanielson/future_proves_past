@@ -161,6 +161,16 @@ BLOCK_STATIC_FIELDS = {
 BLOCK_STATIC_CATEGORICAL = {"prior_league": ["prior_league"], "hs": ["hs_region"]}
 
 
+# Target clock (review 2026-11-27, finding 5): the date the encoder measures each game's distance to the target season
+# from (the clocks tau, the gap-to-target evidence, the time basis, the summaries' years before). "realized_opening" is the
+# unit's period_start, the team's first played game in the box scores — known only after the fact, so a postponement
+# announced after the cutoff moved historical inputs; every run before 2026-11-27 used it and records no clock.
+# "nominal_opening" is ``calendar.nominal_opening(season)``, a fixed date known at every forecast cutoff; new v10 fits use it.
+REALIZED_OPENING = "realized_opening"
+NOMINAL_OPENING = "nominal_opening"
+TARGET_CLOCKS = (REALIZED_OPENING, NOMINAL_OPENING)
+
+
 @dataclass(frozen=True)
 class FeatureSchema:
     name: str
@@ -168,6 +178,7 @@ class FeatureSchema:
     continuous: tuple            # (name, game column or None, transform), CONTINUOUS first
     static_continuous: tuple     # (name, unit column, transform), BASE_STATIC_CONTINUOUS first
     static_categorical: tuple
+    target_clock: str = REALIZED_OPENING
 
     @property
     def field_names(self) -> list[str]:
@@ -178,13 +189,18 @@ class FeatureSchema:
         return [n for n, _, _ in self.static_continuous]
 
     def describe(self) -> dict:
-        return {"name": self.name, "blocks": list(self.blocks), "game_fields": len(self.continuous),
-                "static_continuous": len(self.static_continuous), "static_categorical": list(self.static_categorical)}
+        out = {"name": self.name, "blocks": list(self.blocks), "game_fields": len(self.continuous),
+               "static_continuous": len(self.static_continuous), "static_categorical": list(self.static_categorical)}
+        if self.target_clock != REALIZED_OPENING:      # recorded only when not the clock of every earlier run
+            out["target_clock"] = self.target_clock
+        return out
 
 
-def feature_schema(name: str = "v7", blocks=None) -> FeatureSchema:
+def feature_schema(name: str = "v7", blocks=None, target_clock: str = REALIZED_OPENING) -> FeatureSchema:
     """``v7`` and ``v8`` are fixed; ``v9`` takes the optional blocks (default: the production set ``V9_DEFAULT_BLOCKS``),
-    kept in canonical order."""
+    kept in canonical order. ``target_clock`` (finding 5) defaults to the realized opening, the clock of every saved run."""
+    if target_clock not in TARGET_CLOCKS:
+        raise ValueError(f"Unknown target clock {target_clock!r}; known: {TARGET_CLOCKS}")
     if name in ("v7", "v8"):
         if blocks:
             raise ValueError(f"Feature schema {name} takes no blocks")
@@ -203,7 +219,7 @@ def feature_schema(name: str = "v7", blocks=None) -> FeatureSchema:
         raise ValueError(f"Unknown feature schema {name!r}; known: v7, v8, v9, v10")
     continuous = tuple(CONTINUOUS) + tuple(f for b in chosen for f in BLOCK_GAME_FIELDS.get(b, []))
     static = tuple(BASE_STATIC_CONTINUOUS) + tuple(f for b in chosen for f in BLOCK_STATIC_FIELDS.get(b, []))
-    return FeatureSchema(name, chosen, continuous, static, tuple(cats))
+    return FeatureSchema(name, chosen, continuous, static, tuple(cats), target_clock)
 
 
 DEFAULT_SCHEMA = feature_schema("v7")
@@ -211,24 +227,37 @@ DEFAULT_SCHEMA = feature_schema("v7")
 
 def schema_from_config(config: dict | None, units: pd.DataFrame | None = None) -> FeatureSchema:
     """The schema a run was trained under: recorded in its config (D-065 runs) or, for earlier runs, implied by the
-    tables the way the code decided then (v8 when the units carry ``recruit_status``, else v7)."""
+    tables the way the code decided then (v8 when the units carry ``recruit_status``, else v7). A record without a
+    ``target_clock`` (every run before 2026-11-27) keeps the realized-opening clock it was trained with."""
     rec = (config or {}).get("feature_schema")
     if rec:
-        return feature_schema(rec["name"], rec.get("blocks"))
+        return feature_schema(rec["name"], rec.get("blocks"), rec.get("target_clock", REALIZED_OPENING))
     return feature_schema("v8" if units is not None and "recruit_status" in units.columns else "v7")
 
 
 def resolve_schema(name: str = "auto", blocks=None, units: pd.DataFrame | None = None) -> FeatureSchema:
-    """CLI resolution. ``auto`` is the production model: v9 with ``V9_DEFAULT_BLOCKS`` when the tables carry those
-    blocks' columns (tables v11 and later); older tables fall back to the rule that read them then (v8 iff they carry
-    ``recruit_status``, else v7)."""
+    """Resolution for NEW fits (the command line, the trainer, the teacher). Saved runs never come through here: they
+    restore their recorded schema with ``schema_from_config``.
+
+    ``auto`` (review 2026-11-27, finding 1) is v10 — no provider class label, which marks a redshirt or ineligible season
+    after the fact (D-121) — with ``V9_DEFAULT_BLOCKS`` when the tables carry those blocks' columns and without blocks
+    otherwise. Until 2026-11-27 ``auto`` selected v9 (or v8/v7 on older tables), whose static inputs include that label;
+    a replication of such a run names its schema explicitly. v10 fits date their target clocks at the nominal opening
+    (finding 5); v7-v9 exist to reproduce saved runs and keep the realized-opening clock."""
     if name == "auto":
         if blocks:
             raise ValueError("Feature blocks need --feature-schema v9 or v10")
-        if units is not None and all(c in units.columns for c in AUTO_BLOCK_COLUMNS):
-            return feature_schema("v9")
-        return schema_from_config(None, units)
-    return feature_schema(name, blocks)
+        carried = units is not None and all(c in units.columns for c in AUTO_BLOCK_COLUMNS)
+        return feature_schema("v10", V9_DEFAULT_BLOCKS if carried else (), target_clock=NOMINAL_OPENING)
+    return feature_schema(name, blocks, target_clock=NOMINAL_OPENING if name == "v10" else REALIZED_OPENING)
+
+
+def target_date_days(unit, schema: FeatureSchema | None = None) -> float:
+    """The target date (days since the epoch) the encoder measures distances from, under the schema's target clock."""
+    if schema is not None and schema.target_clock == NOMINAL_OPENING:
+        from ..data.calendar import nominal_opening
+        return float(_days(pd.Series([pd.Timestamp(nominal_opening(int(unit.season)))]))[0])
+    return float(_days(pd.Series([unit.period_start]))[0])
 
 
 def _days(series) -> np.ndarray:
@@ -263,6 +292,8 @@ class GameStore:
     schema: FeatureSchema = DEFAULT_SCHEMA      # D-065: which continuous fields ``raw`` holds
     missing_fields: tuple = ()                  # schema fields whose column the tables lack (read as masked)
     usable: np.ndarray | None = None            # [N] bool, D-095 row policy; None = every row usable (legacy)
+    appeared: np.ndarray | None = None          # [N] bool, the assembler's appearance flag (None: tables without it)
+    counts_valid: np.ndarray | None = None      # [N] bool, the assembler's count-validity flag (None: tables without it)
 
     @classmethod
     def from_frame(cls, games: pd.DataFrame, dobs: pd.Series | None = None, vocab: dict | None = None,
@@ -324,10 +355,35 @@ class GameStore:
             from ..data.folds import UNRESOLVED_GUARD
             guard = g["season_guard"].astype(str).values if "season_guard" in g else np.full(n, "", dtype=object)
             store.usable = guard != UNRESOLVED_GUARD
+        # The assembler's flags (review 2026-11-27): the pool's next-game targets need them, since the transformed fields
+        # clip a negative count to zero and say nothing about whether a listed line was an appearance. A missing flag is False.
+        for name in ("appeared", "counts_valid"):
+            if name in g:
+                setattr(store, name, g[name].astype("boolean").fillna(False).to_numpy(dtype=bool))
         starts = np.flatnonzero(np.r_[True, store.player_id[1:] != store.player_id[:-1]])
         stops = np.r_[starts[1:], n]
         store.index = {int(store.player_id[s]): (int(s), int(e)) for s, e in zip(starts, stops)}
         return store
+
+    def restrict_vocab(self, rows: np.ndarray) -> "GameStore":
+        """A store whose category vocabularies are fitted on ``rows`` only (review 2026-11-27, finding 6): values seen
+        nowhere in those rows take the unknown code 0, the codes of the others follow the same sorted order as
+        ``from_frame``. The fitting rows of a fold are those released by its training cutoff from players it does not
+        hold out, so a category that exists only in later or held-out rows gets no embedding slot of its own and a later
+        table vintage cannot renumber the fold's categories. Every other array is shared with this store."""
+        import dataclasses
+        rows = np.asarray(rows, dtype=np.int64)
+        cats = np.zeros_like(self.cats)
+        vocab = {}
+        for j, c in enumerate(CATEGORICAL):
+            value_of = {int(code): value for value, code in self.vocab[c].items()}
+            seen = np.unique(self.cats[rows, j]) if len(rows) else np.zeros(0, dtype=self.cats.dtype)
+            vocab[c] = {v: i + 1 for i, v in enumerate(sorted(value_of[int(k)] for k in seen if int(k) in value_of))}
+            remap = np.zeros(max(value_of, default=0) + 1, dtype=self.cats.dtype)
+            for code, value in value_of.items():
+                remap[code] = vocab[c].get(value, 0)
+            cats[:, j] = remap[self.cats[:, j]]
+        return dataclasses.replace(self, cats=cats, vocab=vocab)
 
     def rows(self, player_id: int) -> np.ndarray:
         """The player's usable rows, chronological (D-095: guarded rows are left out when the store has a row policy)."""
@@ -415,14 +471,32 @@ class SummaryStore:
         return np.arange(a, b)
 
 
+def _robust_moments(x: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Masked moments with the review's constant-field rule (2026-11-27): (mean, scale, observed) where a field never
+    observed in the fitting rows is marked unobserved (its inputs are masked wherever they appear later) and a field
+    with zero spread gets a unit scale instead of the EPS denominator that turned a first-seen 1 into 10^6."""
+    import warnings
+    observed = ~np.isnan(x).all(axis=0) if len(x) else np.zeros(x.shape[1], dtype=bool)
+    with np.errstate(all="ignore"), warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)          # all-missing columns: handled through ``observed``
+        mu, sigma = np.nanmean(x, axis=0), np.nanstd(x, axis=0)
+    mu = np.where(observed, np.nan_to_num(mu), 0.0)
+    sigma = np.where(observed & (np.nan_to_num(sigma) > EPS), np.nan_to_num(sigma), 1.0)
+    return mu, sigma, observed
+
+
 @dataclass
 class SummaryNormalizer:
     mu: np.ndarray
     sigma: np.ndarray
+    observed: np.ndarray | None = None      # [F] bool under the review's constant-field rule; None = legacy (every field)
 
     @classmethod
-    def fit(cls, store: SummaryStore, rows: np.ndarray) -> "SummaryNormalizer":
+    def fit(cls, store: SummaryStore, rows: np.ndarray, robust: bool = False) -> "SummaryNormalizer":
         x = store.raw[rows] if len(rows) else np.full((1, len(SUMMARY_RAW_FIELDS)), np.nan)
+        if robust:
+            mu, sigma, observed = _robust_moments(x.astype(np.float64))
+            return cls(mu.astype(np.float64), sigma.astype(np.float64), observed)
         with np.errstate(all="ignore"):
             mu, sigma = np.nanmean(x, axis=0), np.nanstd(x, axis=0)
         return cls(np.nan_to_num(mu).astype(np.float64), np.nan_to_num(sigma).astype(np.float64))
@@ -449,6 +523,8 @@ def build_summary_channel(store: SummaryStore | None, rows: np.ndarray, normaliz
     rows = rows[-MAX_SUMMARIES:]
     raw = store.raw[rows].astype(np.float64)
     mask = ~np.isnan(raw)
+    if normalizer.observed is not None:
+        mask &= normalizer.observed
     z = np.where(mask, (raw - normalizer.mu) / (normalizer.sigma + EPS), 0.0)
     years = np.log1p(np.maximum(target_days - store.end_days[rows], 0.0) / YEAR_DAYS)
     x = np.concatenate([z, years[:, None]], axis=1).astype(np.float32)
@@ -462,15 +538,25 @@ def build_summary_channel(store: SummaryStore | None, rows: np.ndarray, normaliz
 
 @dataclass
 class Normalizer:
-    """Masked means and standard deviations fitted on one fold's training games."""
+    """Masked means and standard deviations fitted on one fold's training games.
+
+    ``robust`` fits (review 2026-11-27) also keep which fields the fitting rows observed at all: a field never observed
+    is masked wherever it appears later, and a constant field gets a unit scale. Legacy fits (``observed`` None, every
+    run before 2026-11-27) keep the EPS denominator so their inputs are reproduced exactly."""
     mu: np.ndarray
     sigma: np.ndarray
     static_mu: np.ndarray
     static_sigma: np.ndarray
+    observed: np.ndarray | None = None          # [F] bool, robust fits only
+    static_observed: np.ndarray | None = None   # [S] bool, robust fits only
 
     @classmethod
-    def fit(cls, store: GameStore, rows: np.ndarray, cutoff_days: float, static: np.ndarray) -> "Normalizer":
+    def fit(cls, store: GameStore, rows: np.ndarray, cutoff_days: float, static: np.ndarray, robust: bool = False) -> "Normalizer":
         x = store.continuous(rows, cutoff_days)
+        if robust:
+            mu, sigma, observed = _robust_moments(np.asarray(x, dtype=np.float64))
+            s_mu, s_sigma, s_observed = _robust_moments(np.asarray(static, dtype=np.float64))
+            return cls(mu.astype(np.float32), sigma.astype(np.float32), s_mu, s_sigma, observed, s_observed)
         mu = np.nanmean(x, axis=0)
         sigma = np.nanstd(x, axis=0)
         s_mu, s_sigma = np.nanmean(static, axis=0), np.nanstd(static, axis=0)
@@ -478,11 +564,15 @@ class Normalizer:
 
     def games(self, x: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         mask = ~np.isnan(x)
+        if self.observed is not None:
+            mask &= self.observed
         z = np.where(mask, (x - self.mu) / (self.sigma + EPS), 0.0)
         return z.astype(np.float32), mask
 
     def static(self, s: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         mask = ~np.isnan(s)
+        if self.static_observed is not None:
+            mask &= self.static_observed
         z = np.where(mask, (s - self.static_mu) / (self.static_sigma + EPS), 0.0)
         return z.astype(np.float32), mask
 
@@ -652,8 +742,9 @@ def build_example(unit, *, store: GameStore, normalizer: Normalizer, static, sta
     channel's. A reconstruction example passes the target's forecast cutoff there, so its prior-NCAA context stays
     frozen at the target forecast date, identical to the forward example of the same unit (D-095). ``reader`` applies to
     the source channel only (D-109); the source anchor for the time basis is the channel's own anchor, so a truncated
-    channel never dates its age and gap at a game the encoder does not see."""
-    target_days = float(_days(pd.Series([unit.period_start]))[0])
+    channel never dates its age and gap at a game the encoder does not see. The target date follows the store schema's
+    target clock (finding 5): the realized first game for saved runs, the nominal opening for new v10 fits."""
+    target_days = target_date_days(unit, store.schema)
     intl = build_channel(store, intl_rows, cutoff_days=cutoff_days, target_days=target_days, normalizer=normalizer, reader=reader)
     ncaa = build_channel(store, ncaa_rows, cutoff_days=cutoff_days if ncaa_cutoff_days is None else ncaa_cutoff_days,
                          target_days=target_days, normalizer=normalizer)

@@ -35,7 +35,7 @@ from ..data.folds import Fold, player_index
 from ..data.manifests import file_sha256, load_manifest, write_manifest
 from ..data.tables import read_tables
 from ..model import features as F
-from ..model.dataset import FoldDataset, cohort_masks, first_year_flags, future_targets, stratum_weights
+from ..model.dataset import FOLD_SAFE_PREPROCESSING, FoldDataset, cohort_masks, first_year_flags, future_targets, stratum_weights
 from ..model.distributions import SeasonParameters
 from ..model.baseline import AggregateBaseline
 from ..model.observation import SummedRoundingSensitivityKernel
@@ -76,6 +76,16 @@ def cross_stop_parts(players, folds: int = 2) -> tuple[set, ...]:
 def cross_stop_halves(players) -> tuple[set, set]:
     """Split the validation season's players into two balanced halves by a fixed permutation (D-067)."""
     return cross_stop_parts(players, 2)
+
+
+def stop_player_rule(fold_season: int, cross_stop: int | None = None, cross_stop_folds: int = 2):
+    """The early-stopping players as a function of a fold's training units: every player with a validation-season
+    (fold − 1) unit, or the cross-stopping part ``cross_stop`` of them (D-067). ``FoldDataset.build`` applies it before
+    any statistic is fitted (review 2026-11-27, finding 4), ``run_arm`` and ``report`` share it."""
+    def rule(train_units: pd.DataFrame) -> set:
+        season_players = set(int(p) for p in train_units.loc[train_units["season"] == fold_season - 1, "player_id"])
+        return season_players if cross_stop is None else cross_stop_parts(season_players, cross_stop_folds)[int(cross_stop)]
+    return rule
 
 
 def season_masks(tu: pd.DataFrame, *, train_max_season: int, stop_season: int, stop_players=None):
@@ -337,12 +347,64 @@ def fit_baseline(likelihood, examples, *, batch_limit: int, seed: int, max_iter:
 
 
 PROTOCOL_PATH = Path(__file__).resolve().parents[2] / "config" / "protocol.json"
+PACKAGED_PROTOCOL_PATH = Path(__file__).resolve().parents[1] / "protocol.json"     # the installed package's copy
 
 
 def protocol_test_season() -> int:
     """The registered one-shot test season, ``experiment.test_season`` in config/protocol.json (D-095). It used to be
-    inferred as the tables' last season, which would move as soon as tables carrying a later season are built."""
-    return int(json.loads(PROTOCOL_PATH.read_text())["experiment"]["test_season"])
+    inferred as the tables' last season, which would move as soon as tables carrying a later season are built. An
+    installed package has no project config directory and reads its packaged copy (review 2026-11-27)."""
+    path = PROTOCOL_PATH if PROTOCOL_PATH.is_file() else PACKAGED_PROTOCOL_PATH
+    return int(json.loads(path.read_text())["experiment"]["test_season"])
+
+
+RESUME_OPERATIONAL = ("epochs", "threads", "out")    # may change between a checkpoint and its resumption
+
+
+def _canonical(value) -> str:
+    return json.dumps(value, sort_keys=True, default=str)
+
+
+def check_resume_contract(saved: dict | None, current: dict) -> str:
+    """Compare the checkpoint's training contract with the resuming run's (review 2026-11-27, finding 8). A mismatch in
+    any recorded key — arm, seed, fold, tables, feature schema, preprocessing, held-out players, recipe — raises: the
+    weights belong to a different experiment. Operational settings (``RESUME_OPERATIONAL``, e.g. a larger epoch limit) are
+    not part of the contract. A checkpoint written before contracts existed cannot be checked; it is accepted with a
+    warning and the run records that its resumption was unverified."""
+    if saved is None:
+        print(json.dumps({"warning": "resuming a checkpoint without a training contract (written before 2026-11-27); "
+                                     "its arm, seed, fold and tables cannot be verified"}), file=sys.stderr, flush=True)
+        return "unverified: checkpoint predates the training contract"
+    differing = sorted(k for k in set(saved) | set(current) if _canonical(saved.get(k)) != _canonical(current.get(k)))
+    if differing:
+        raise ValueError(f"checkpoint_last.pt was written under a different training contract ({', '.join(differing)}); "
+                         "refusing to resume another experiment's weights")
+    return "contract matched"
+
+
+def pool_settings(*, fold_season: int, seed: int, fold, pretrain_epochs: int, pretrain_examples: int, batch_size: int, lr: float,
+                  nodes_train: int, base_params: dict) -> dict:
+    """The pretraining settings of the pool contract. The pretraining head starts at the fitted intercepts, so their
+    digest is part of the key (review 2026-11-27): runs whose baselines differ (e.g. another ``baseline_rows``) never share
+    a cached pool checkpoint."""
+    from ..model.artifact import canonical_sha256
+    init = {k: (v.tolist() if hasattr(v, "dim") and v.dim() else float(v)) for k, v in sorted(base_params.items())}
+    return {"fold": fold_season, "seed": seed, "training_cutoff": str(fold.training_cutoff.date()), "epochs": pretrain_epochs,
+            "examples_per_epoch": pretrain_examples, "batch_size": batch_size, "lr": lr, "nodes": nodes_train,
+            "head_initialization_sha256": canonical_sha256(init)}
+
+
+def history_cohort_summary(units: pd.DataFrame, visible: np.ndarray) -> dict:
+    """Which cohort definition the comparisons use, and how far it is from what the model sees (review 2026-11-27).
+    The strata (``cohort_masks``) count every pre-cutoff game in the tables, including rows the D-095 row policy removes
+    from the inputs; ``visible`` is the number of game rows the model receives per evaluation unit."""
+    m = cohort_masks(units)
+    seen = np.asarray(visible) > 0
+    return {"definition": "tables: game counts released by the cutoff, every competition period (unresolved periods included)",
+            "visible_rows": "game rows the model receives at the forecast cutoff (row policy and strict exclusion applied)",
+            "intl_entrant_with_no_visible_games": int((m["intl_entrant"] & ~seen).sum()),
+            "no_tracked_history_with_visible_games": int((m["no_tracked_history"] & seen).sum()),
+            "first_year_with_no_visible_games": int((m["first_year"] & ~seen).sum())}
 
 
 def run_arm(*, tables: Path, fold_season: int, arm: str, seed: int, out: Path, epochs: int = 20, batch_size: int = 256,
@@ -384,6 +446,9 @@ def run_arm(*, tables: Path, fold_season: int, arm: str, seed: int, out: Path, e
         raise ValueError("model_kind must be 'tower' (reference) or 'aggregate' (feature baseline)")
     if arm in PRETRAIN_ARMS and model_kind != "tower":
         raise ValueError("Pretraining arms are defined for the reference tower")
+    if direction_film and arm in PRETRAIN_ARMS:
+        # Review 2026-11-27: pool batches carry no direction, so the first pool minibatch would fail; refused at startup.
+        raise ValueError("direction_film is defined for supervised examples only; it cannot be combined with the pool arms B, C, C_shuf")
     out = Path(out)
     # The run directory exists from launch (status.json, epoch checkpoints); run.json marks completion (D-040).
     if (out / "run.json").exists():
@@ -429,10 +494,15 @@ def run_arm(*, tables: Path, fold_season: int, arm: str, seed: int, out: Path, e
     # Memory (2026-11-20): the per-player index is read only for the reconstruction windows' dates, seasons and record ids, so it
     # is built from those columns alone (same rows, same order) instead of all 128 columns of 5M non-NCAA rows.
     index = player_index(tab["games"][[c for c in INDEX_COLUMNS if c in tab["games"].columns]])
+    # Fitted preprocessing (review 2026-11-27, findings 2, 4, 6): the stopping players are fixed before any statistic is
+    # fitted, and the vocabulary, normalization and strict-control statics follow FOLD_SAFE_PREPROCESSING (recorded below).
+    preprocessing = dict(FOLD_SAFE_PREPROCESSING)
     ds = FoldDataset.build(tab, fold, store, test_cohort_players=test_players, index=index, seed=seed,
                            exclude_assumed_zeros=exclude_assumed_zeros, k_values=tuple(recon_k), max_years=recon_max_years,
                            exclude_post_first_season=exclude_post_first_season_logs, label_scope=label_scope,
-                           weighting=weighting, first_year_share=first_year_share, backward_reader=backward_reader)
+                           weighting=weighting, first_year_share=first_year_share, backward_reader=backward_reader,
+                           preprocessing=preprocessing, stop_players=stop_player_rule(fold_season, cross_stop, cross_stop_folds))
+    store = ds.store                     # its category codes were fitted on the fold's fitting rows (finding 6)
     if max_train_units is not None:
         keep = ds.train_units.sample(n=min(max_train_units, len(ds.train_units)), random_state=seed)
         ds = dataclasses.replace(ds, train_units=keep.reset_index(drop=True),
@@ -446,8 +516,9 @@ def run_arm(*, tables: Path, fold_season: int, arm: str, seed: int, out: Path, e
     cross_stop_info = None if cross_stop is None else {
         "stopping_half": cross_stop, "folds": int(cross_stop_folds), "salt": CROSS_STOP_SALT, "validation_season_players": len(season_players),
         "stop_players": len(stop_players), "players_trained_from_validation_season": len(season_players - stop_players)}
-    if len(ds.windows):
-        ds = dataclasses.replace(ds, windows=ds.windows[~ds.windows["player_id"].isin(stop_players)], heldout=ds.heldout | stop_players)
+    # Always held out (review 2026-11-27): the strict control has no windows, and its pool must still leave them out.
+    ds = dataclasses.replace(ds, windows=ds.windows[~ds.windows["player_id"].isin(stop_players)] if len(ds.windows) else ds.windows,
+                             heldout=ds.heldout | stop_players)
     if exclude_post_first_season_logs:
         # D-041 guard: the exclusion must survive every dataset rebuild above (a dropped mask reproduces arm A exactly).
         if ds.excluded_rows is None or int(ds.excluded_rows.sum()) == 0:
@@ -486,6 +557,9 @@ def run_arm(*, tables: Path, fold_season: int, arm: str, seed: int, out: Path, e
     stop_weights = np.array([e.weight for e in stop], dtype=float)
     stop_criterion = "first_year_share_weighted_mean" if first_year_share is not None else "unweighted_mean"
     evaluate = ds.evaluation_examples()
+    if deploy and (evaluate or len(ds.eval_units)):
+        raise RuntimeError("A deployment run built evaluation units; deployment scores nothing (finding 11)")
+    visible = ds.visible_history_counts()      # game rows each evaluation unit's model input holds (review 2026-11-27)
     t_data = time.time() - t0
     n_fwd = sum(e.direction == "-" for e in train)
     n_rec = len(train) - n_fwd
@@ -518,8 +592,9 @@ def run_arm(*, tables: Path, fold_season: int, arm: str, seed: int, out: Path, e
         # are never matched.
         from ..model import pool as pool_module, torch_likelihood as lik_module, tower as tower_module
         from ..model.artifact import canonical_sha256, code_sha256, pool_contract
-        settings = {"fold": fold_season, "seed": seed, "training_cutoff": str(fold.training_cutoff.date()), "epochs": pretrain_epochs,
-                    "examples_per_epoch": pretrain_examples, "batch_size": batch_size, "lr": lr, "nodes": nodes_train}
+        settings = pool_settings(fold_season=fold_season, seed=seed, fold=fold, pretrain_epochs=pretrain_epochs,
+                                 pretrain_examples=pretrain_examples, batch_size=batch_size, lr=lr, nodes_train=nodes_train,
+                                 base_params=base_params)
         contract = pool_contract(tables_sha256=tab["manifest"].get("payload_sha256"), schema=fs.describe(), store=store,
                                  normalizer=ds.normalizer, heldout=ds.heldout, excluded_rows=ds.excluded_rows,
                                  architecture=tower.architecture, vocab_sizes=vocab_sizes, static_sizes=static_sizes,
@@ -613,10 +688,37 @@ def run_arm(*, tables: Path, fold_season: int, arm: str, seed: int, out: Path, e
                 term = term + future_weight * err.mean()
         return sel_weight * term
 
-    # Epoch checkpoints with optimizer and RNG state; a status record; resumption (D-040).
+    # Epoch checkpoints with optimizer and RNG state; a status record; resumption (D-040). The checkpoint carries the run's
+    # training contract — experiment identity, data fingerprint, preprocessing and recipe — and a resumption must match it
+    # (review 2026-11-27, finding 8). Operational settings (RESUME_OPERATIONAL) stay outside it.
+    from ..model.artifact import canonical_sha256 as _sha, normalizer_sha256 as _norm_sha
+    resume_contract = {
+        "arm": arm, "model": model_kind, "fold": fold_season, "seed": seed, "deploy": bool(deploy), "protocol_test": protocol_test,
+        "tables_payload_sha256": tab["manifest"].get("payload_sha256"), "feature_schema": fs.describe(),
+        "architecture": dict(getattr(tower, "architecture", {})), "preprocessing": preprocessing,
+        "normalizer_sha256": _norm_sha(ds.normalizer), "vocab_sha256": _sha(store.vocab), "static_vocab_sha256": _sha(ds.static_vocab),
+        "heldout_players_sha256": _sha(sorted(int(p) for p in ds.heldout)),
+        "excluded_game_rows": int(ds.excluded_rows.sum()) if ds.excluded_rows is not None else 0,
+        "units": {"train_forward": n_fwd, "train_reconstruction": n_rec, "stop": len(stop), "eval": len(evaluate)},
+        # the pool's contract digest (deterministic), not the checkpoint bytes; the baseline fit is implied by data, seed and recipe
+        "pretraining_contract_sha256": None if pretrained_info is None else pretrained_info.get("contract_sha256"),
+        "distillation": None if targets is None else {**targets.describe(), "alpha": distill_alpha, "beta": distill_beta},
+        "recipe": {"batch_size": batch_size, "lr": lr, "patience": patience, "nodes_train": nodes_train, "nodes_eval": nodes_eval,
+                   "max_train_units": max_train_units, "baseline_rows": baseline_rows, "baseline_iter": baseline_iter,
+                   "quadrature_tolerance": quadrature_tolerance, "exclude_assumed_zeros": exclude_assumed_zeros,
+                   "lambda_plus": lambda_plus, "pretrain_epochs": pretrain_epochs, "pretrain_examples": pretrain_examples,
+                   "recon_max_years": recon_max_years, "recon_k": list(recon_k), "backward_reader": backward_reader,
+                   "exclude_post_first_season_logs": exclude_post_first_season_logs, "recon_holdout_share": recon_holdout_share,
+                   "label_scope": label_scope, "weighting": weighting, "first_year_share": first_year_share,
+                   "cross_stop": cross_stop, "cross_stop_folds": int(cross_stop_folds), "future_weight": future_weight,
+                   "game_dropout": game_dropout, "average_last": average_last, "lr_decay": lr_decay,
+                   "train_overtime_tail": train_overtime_tail, "row_guard": bool(row_guard), "history_dropout": history_dropout,
+                   "history_dropout_scope": history_dropout_scope, "batch_normalizer": batch_normalizer}}
+    resume_verification = None
     epoch_start, active = 0, {"wall_seconds": 0.0, "cpu_seconds": 0.0}
     if resume and checkpoint_path.exists():
         ck = torch.load(checkpoint_path, weights_only=False)
+        resume_verification = check_resume_contract(ck.get("resume_contract"), resume_contract)
         tower.load_state_dict(ck["tower"])
         if align is not None and ck.get("align") is not None:
             align.load_state_dict(ck["align"])
@@ -639,7 +741,7 @@ def run_arm(*, tables: Path, fold_season: int, arm: str, seed: int, out: Path, e
                     "best_state": best_state, "bad_epochs": bad_epochs, "updates": updates, "active": active,
                     "forward_rng": forward_rng.bit_generator.state, "recon_rng": recon_rng.bit_generator.state,
                     "aug_rng": aug_rng.bit_generator.state, "hist_rng": hist_rng.bit_generator.state, "epoch_states": epoch_states,
-                    "torch_rng": torch.get_rng_state()}, checkpoint_path)
+                    "torch_rng": torch.get_rng_state(), "resume_contract": resume_contract}, checkpoint_path)
         best_epoch = min(curve, key=lambda c: c["stop_nll"])["epoch"] if curve else None
         _status("training", epochs_completed=done, epochs_max=epochs, patience=patience, best_epoch=best_epoch,
                 best_stop_nll=(best if curve else None), bad_epochs=bad_epochs, active_wall_seconds=active["wall_seconds"],
@@ -741,15 +843,23 @@ def run_arm(*, tables: Path, fold_season: int, arm: str, seed: int, out: Path, e
         for name in ["all"] + STRATA:
             m = np.ones(len(nll_tower), dtype=bool) if name == "all" else masks[name]
             n = int(m.sum())
-            diff = nll_base[m] - nll_tower[m]
-            summary[name] = {"n": n, "nonfinite": int((m & ~finite).sum()), "nll_tower": float(nll_tower[m].mean()) if n else None,
-                             "nll_baseline": float(nll_base[m].mean()) if n else None,
-                             "gain_vs_baseline": float(diff.mean()) if n else None,
-                             "gain_se": float(diff.std(ddof=1) / math.sqrt(n)) if n > 1 else None}
+            with np.errstate(invalid="ignore"):
+                diff = nll_base[m] - nll_tower[m]
+                # Review 2026-11-27: each model's zero-probability rows are counted; an infinite mean is kept and written
+                # as an explicit "+inf"/"-inf" (serialization.encode_nonfinite), never dropped from the cohort.
+                summary[name] = {"n": n, "nonfinite": int((m & ~finite).sum()),
+                                 "zero_probability_tower": int(np.isposinf(nll_tower[m]).sum()),
+                                 "zero_probability_baseline": int(np.isposinf(nll_base[m]).sum()),
+                                 "nll_tower": float(nll_tower[m].mean()) if n else None,
+                                 "nll_baseline": float(nll_base[m].mean()) if n else None,
+                                 "gain_vs_baseline": float(diff.mean()) if n else None,
+                                 "gain_se": float(diff.std(ddof=1) / math.sqrt(n)) if n > 1 else None}
+        cohort_definition = history_cohort_summary(ds.eval_units, visible)
         per_unit = pd.DataFrame({"unit_id": ds.eval_units["unit_id"].values, "nll_tower": nll_tower, "nll_baseline": nll_base,
-                                 "nll_tower_conditioned_overtime": nll_tower_conditioned, **{k: v for k, v in masks.items()}})
+                                 "nll_tower_conditioned_overtime": nll_tower_conditioned, **{k: v for k, v in masks.items()},
+                                 "visible_history_games": visible})
     else:   # deployment: no evaluation season
-        eval_quadrature = base_quadrature = kernel_sensitivity = None
+        eval_quadrature = base_quadrature = kernel_sensitivity = cohort_definition = None
         summary = {}
         finite = np.zeros(0, dtype=bool)
         per_unit = pd.DataFrame(columns=["unit_id", "nll_tower", "nll_baseline", "nll_tower_conditioned_overtime"])
@@ -770,13 +880,14 @@ def run_arm(*, tables: Path, fold_season: int, arm: str, seed: int, out: Path, e
                      "architecture": dict(getattr(tower, "architecture", {}))},
         state_dict=best_state, feature_schema={**fs.describe(), "missing_game_fields": list(store.missing_fields)},
         vocab=store.vocab, static_vocab=ds.static_vocab, normalizer=ds.normalizer, row_guard=bool(row_guard),
+        summary_normalizer=ds.summary_normalizer,
         seasons={"fold": fold_season, "train_through": fold_season - 2, "stop": fold_season - 1, "protocol_test": protocol_test,
                  "deploy": bool(deploy), "cross_stop": cross_stop, "cross_stop_folds": int(cross_stop_folds)},
         tables_manifest={"payload_sha256": tab["manifest"].get("payload_sha256"),
                          "tables": {k: v["sha256"] for k, v in tab["manifest"]["tables"].items()}},
         data_policy={"normalizer_exclusion": True, "post_first_season_logs_excluded": bool(exclude_post_first_season_logs),
                      "label_scope": label_scope, "heldout_players": len(ds.heldout),
-                     "heldout_players_sha256": canonical_sha256(sorted(int(p) for p in ds.heldout))},
+                     "heldout_players_sha256": canonical_sha256(sorted(int(p) for p in ds.heldout)), "preprocessing": preprocessing},
         conventions={"score": "marginal NLL of (G, J, M, B), overtime summed out", "minutes_kernel": "once-rounded season total",
                      "eval_quadrature_nodes": int(eval_quadrature["nodes"]) if eval_quadrature else int(nodes_eval),
                      "schedule": "realized S (scenario)", "foul_limit_per_game": 5},
@@ -824,6 +935,8 @@ def run_arm(*, tables: Path, fold_season: int, arm: str, seed: int, out: Path, e
                                               if exclude_post_first_season_logs else "included"),
                    "excluded_game_rows": int(ds.excluded_rows.sum()) if ds.excluded_rows is not None else 0,
                    "normalizer_exclusion": True,     # D-072/D-078: the normalization statistics exclude the same rows as the inputs
+                   "preprocessing": preprocessing,   # review 2026-11-27: the fitted-preprocessing rules (dataset.FOLD_SAFE_PREPROCESSING)
+                   "resume": {"resumed_after_epoch": epoch_start if resume_verification else None, "verification": resume_verification},
                    "row_guard": bool(row_guard),     # D-095: unresolved competition periods excluded from every store consumer
                    "protocol_test_season": protocol_test,
                    "reconstruction_windows": {"max_years": recon_max_years, "k_values": [k for k in recon_k],
@@ -851,8 +964,13 @@ def run_arm(*, tables: Path, fold_season: int, arm: str, seed: int, out: Path, e
         "training": {"curve": curve, "best_stop_nll": best, "epochs_run": len(curve), "seconds": time.time() - t2, "averaging": averaging},
         "timing": {"data_seconds": t_data, "baseline_seconds": t_base, "total_seconds": time.time() - t0},
         "evaluation": summary,
+        "evaluation_cohort_definition": cohort_definition,
     }
+    # Review 2026-11-27 (finding 10): an infinite score is a valid, maximally bad result; strict JSON cannot hold it, so every
+    # non-finite number is written as an explicit "+inf", "-inf" or "nan" instead of failing at the very end of a fit.
+    from ..serialization import encode_nonfinite
+    payload = encode_nonfinite(payload)
     write_manifest(out / "run.json", payload)
-    _status("done", epochs_completed=len(curve), best_stop_nll=best, active_wall_seconds=active["wall_seconds"],
+    _status("done", epochs_completed=len(curve), best_stop_nll=encode_nonfinite(best), active_wall_seconds=active["wall_seconds"],
             active_cpu_seconds=active["cpu_seconds"], total_seconds=time.time() - t0)
     return payload

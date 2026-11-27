@@ -43,7 +43,7 @@ from ..model.likelihood import SeasonModel, SeasonOutcome
 from ..model.production import COUNT_NAMES, MAKE_ATTEMPTS, RATE_NAMES, ProductionParameters
 from ..model.torch_likelihood import DifferentiableSeasonLikelihood
 from ..model.tower import ReferenceTower
-from .train import STRATA, _batches, _score, season_batch
+from .train import STRATA, _batches, _score, history_cohort_summary, season_batch, stop_player_rule
 
 ASSUMED_ZERO = FoldDataset.ASSUMED_ZERO
 
@@ -89,6 +89,59 @@ def row_parameters(params: dict, i: int) -> SeasonParameters:
                             production=prod, **link)
 
 
+BASE_PARAM_KEYS = ("pi_g", "alpha_g", "beta_g", "alpha_j", "beta_j", "nu", "alpha_m", "beta_m", "pi_m",
+                   "rates", "dispersions", "makes_alpha", "makes_beta")
+
+
+def parameter_keys(model) -> tuple:
+    """The per-row parameters a model's season law uses, from ITS OWN architecture (review 2026-11-27): a comparison
+    checkpoint with the volume-aware (D-130), linked or conditional (D-147) law keeps its extra parameters in sampling."""
+    arch = getattr(model, "architecture", {}) or {}
+    keys = BASE_PARAM_KEYS
+    if arch.get("volume_law"):
+        keys += ("makes_gamma", "makes_center")
+    if arch.get("linked_law"):
+        keys += ("minutes_link", "rate_gamma")
+    if arch.get("conditional_law"):
+        keys += tuple(CL.SHAPES)
+    return keys
+
+
+def model_parameters(model, examples, batch_size: int, keys: tuple | None = None) -> dict:
+    """Per-row parameters [N, ...] of ``model`` on ``examples`` (numpy), for the model's own ``parameter_keys``."""
+    keys = parameter_keys(model) if keys is None else keys
+    out = {k: [] for k in keys}
+    with torch.no_grad():
+        for group in _batches(examples, batch_size, None):
+            p = model(F.collate(group))
+            for k in keys:
+                out[k].append(p[k].detach())
+    return {k: torch.cat(v).numpy() for k, v in out.items()}
+
+
+PREDICTIVE_KEYS = ("games", "minutes", "points", "fg2a", "fg2m", "fg3a", "fg3m")
+
+
+def simulate_predictive(params: dict, schedules, draws: int, seed: int):
+    """Predictive mean and 90% interval per unit from ``draws`` simulated seasons of each row's fitted law (the season
+    law the parameters describe, every optional factor included). Returns (mean, lo, hi) dicts of lists by quantity."""
+    rr = np.random.default_rng(seed)
+    pred = {k: [] for k in PREDICTIVE_KEYS}
+    lo = {k: [] for k in pred}
+    hi = {k: [] for k in pred}
+    for i in range(len(schedules)):
+        sm = SeasonModel(row_parameters(params, i))
+        samples = [sm.sample(int(schedules[i]), rr) for _ in range(draws)]
+        for k, values in (("games", [s.games for s in samples]), ("minutes", [s.recorded_minutes for s in samples]),
+                          ("points", [s.points for s in samples]), ("fg2a", [s.counts["A2"] for s in samples]), ("fg2m", [s.counts["K2"] for s in samples]),
+                          ("fg3a", [s.counts["A3"] for s in samples]), ("fg3m", [s.counts["K3"] for s in samples])):
+            arr = np.asarray(values, dtype=float)
+            pred[k].append(arr.mean())
+            lo[k].append(np.quantile(arr, 0.05))
+            hi[k].append(np.quantile(arr, 0.95))
+    return pred, lo, hi
+
+
 def reliability(prob: np.ndarray, outcome: np.ndarray, bins: int = 10) -> dict:
     """Calibration of a probability forecast: mean predicted vs observed rate by quantile bin, and the Brier score."""
     order = np.argsort(prob)
@@ -103,15 +156,34 @@ def interval_coverage(lo: np.ndarray, hi: np.ndarray, observed: np.ndarray) -> f
     return float(np.mean((observed >= lo) & (observed <= hi)))
 
 
-def _paired(delta: np.ndarray, masks: dict) -> dict:
+def _paired(delta: np.ndarray, masks: dict, nll_this: np.ndarray | None = None, nll_other: np.ndarray | None = None) -> dict:
+    """Paired differences (other − this, positive favours this run) per cohort over EVERY unit of the cohort (review
+    2026-11-27, finding 10): an infinite score — the observed season given zero probability — keeps its row, so the mean
+    is ±inf (written "+inf"/"-inf") and an inf − inf row makes it undefined ("nan"), never a finite mean over fewer
+    players. Each model's zero-probability and invalid rows are counted; the finite-row statistics are reported
+    separately under explicit names."""
     out = {}
+    delta = np.asarray(delta, dtype=float)
     for name in ["all"] + STRATA:
-        m = np.ones(len(delta), dtype=bool) if name == "all" else masks[name]
-        m = m & np.isfinite(delta)
+        m = np.ones(len(delta), dtype=bool) if name == "all" else np.asarray(masks[name], dtype=bool)
+        d = delta[m]
         n = int(m.sum())
-        out[name] = {"n": n, "mean": float(delta[m].mean()) if n else None,
-                     "se": float(delta[m].std(ddof=1) / math.sqrt(n)) if n > 1 else None,
-                     "share_improved": float((delta[m] > 0).mean()) if n else None}
+        fin = np.isfinite(d)
+        nf = int(fin.sum())
+        with np.errstate(invalid="ignore"):
+            entry = {"n": n, "mean": float(d.mean()) if n else None,
+                     "se": (float(d.std(ddof=1) / math.sqrt(n)) if fin.all() else float("nan")) if n > 1 else None,
+                     "share_improved": (float((d > 0).mean()) if not np.isnan(d).any() else float("nan")) if n else None,
+                     "n_finite": nf, "n_undefined": int(np.isnan(d).sum()),
+                     "mean_finite_rows": float(d[fin].mean()) if nf else None,
+                     "se_finite_rows": float(d[fin].std(ddof=1) / math.sqrt(nf)) if nf > 1 else None,
+                     "share_improved_finite_rows": float((d[fin] > 0).mean()) if nf else None}
+        for tag, x in (("this", nll_this), ("compare", nll_other)):
+            if x is not None:
+                xs = np.asarray(x, dtype=float)[m]
+                entry[f"zero_probability_{tag}"] = int(np.isposinf(xs).sum())
+                entry[f"invalid_{tag}"] = int((np.isnan(xs) | np.isneginf(xs)).sum())
+        out[name] = entry
     return out
 
 
@@ -143,7 +215,8 @@ def component_diagnostics(lik, examples, model, params_all, units, masks, *, bat
     from ..model.torch_likelihood import beta_binomial_logpmf
     from scipy.stats import betabinom
     idx = {n: i for i, n in enumerate(COUNT_NAMES)}
-    total, opp, makes, latent = [], [], [], []
+    total, opp, makes, latent, expected = [], [], [], [], []
+    minute_dependent = False
     with torch.no_grad():
         for group in _batches(examples, batch_size, None):
             batch = F.collate(group)
@@ -157,8 +230,17 @@ def component_diagnostics(lik, examples, model, params_all, units, masks, *, bat
                 al, be = makes_shapes_at(p, j, sb.counts[:, idx[attempt]])
                 m = m + beta_binomial_logpmf(sb.counts[:, idx[make]], sb.counts[:, idx[attempt]], al, be)
             total.append(t); opp.append(o); makes.append(m)
-            latent.append(lik.latent_minutes_given_opportunity(sb_m, params=p))
+            lat = lik.latent_minutes_given_opportunity(sb_m, params=p)
+            latent.append(lat)
+            if not cohorts_only and ("rate_gamma" in p or "cond_rates" in p):
+                # Review 2026-11-27: under the linked and conditional laws the per-40 rates move with the latent minutes, so
+                # the conditional count mean integrates rate × exposure over them instead of multiplying at E[M*].
+                minute_dependent = True
+                expected.append(lik.expected_counts_given_opportunity(sb_m, params=p))
+            else:
+                expected.append(p["rates"].detach().to(torch.float64) * (lat / 40.0)[:, None])
     total, opp, makes, latent = (torch.cat(x).numpy() for x in (total, opp, makes, latent))
+    expected = torch.cat(expected).numpy()          # [N, R] E[count_r | G, J, M, x] (exact under every law)
     finite = np.isfinite(total) & np.isfinite(opp)
     production_given = total - opp
     volume_other = production_given - makes            # attempts and non-shooting counts given opportunity
@@ -212,6 +294,8 @@ def component_diagnostics(lik, examples, model, params_all, units, masks, *, bat
     for fam, names in RATE_FAMILIES.items():
         obs = sum(counts[:, idx[n]] for n in names)
         pred = sum(params_all["rates"][:, rate_index[n]] for n in names)
+        # Reference law: rate × E[M*]/40 exactly as before (identical arithmetic); minute-dependent laws: the integrated mean.
+        pred_count = sum(expected[:, rate_index[n]] for n in names) if minute_dependent else pred * exact_exposure
         for name in ("all", "intl_entrant"):
             mk = enough & (np.ones(len(obs), bool) if name == "all" else masks[name])
             if not mk.any():
@@ -220,8 +304,11 @@ def component_diagnostics(lik, examples, model, params_all, units, masks, *, bat
                      "observed_per40_mean": float((obs[mk] / exposure[mk]).mean()),
                      "predicted_per40_mean": float(pred[mk].mean()),
                      "mae_per40": float(np.abs(obs[mk] / exposure[mk] - pred[mk]).mean()),
-                     "conditional_count_mae_exact": float(np.abs(obs[mk] - pred[mk] * exact_exposure[mk]).mean()),
+                     "conditional_count_mae_exact": float(np.abs(obs[mk] - pred_count[mk]).mean()),
                      "conditional_count_mae_plugin_recorded_minutes": float(np.abs(obs[mk] - pred[mk] * exposure[mk]).mean())}
+            if minute_dependent:
+                entry["rate_definition"] = ("per-40 rate at the law's reference minutes; the exact count mean integrates the "
+                                            "minute-dependent rate times exposure over the latent minutes")
             if fam in TRUNCATED_FAMILIES:
                 # D-095: fouls are upper-truncated at foul_limit_per_game × games, so rate × exposure is not their mean and
                 # the "exact" label does not hold. The truncated mean at the expected exposure is reported instead, as a
@@ -229,13 +316,16 @@ def component_diagnostics(lik, examples, model, params_all, units, masks, *, bat
                 (rate_name,) = names
                 cap = TRUNCATED_FAMILIES[fam] * units["games_played"].values.astype(float)
                 disp = params_all["dispersions"][:, rate_index[rate_name]]
-                trunc = truncated_nb_mean(pred * exact_exposure, disp, cap)
+                trunc = truncated_nb_mean(pred_count, disp, cap)
                 entry["conditional_count_mae_exact"] = None
                 entry["conditional_count_mae_truncated_plugin"] = float(np.abs(obs[mk] - trunc[mk]).mean())
                 entry["truncation_cap_per_game"] = TRUNCATED_FAMILIES[fam]
             rates[f"{fam}:{name}"] = entry
     ast, tov = counts[:, idx["AST"]], counts[:, idx["TOV"]]
-    p_ast, p_tov = params_all["rates"][:, rate_index["AST"]] * exact_exposure, params_all["rates"][:, rate_index["TOV"]] * exact_exposure
+    if minute_dependent:
+        p_ast, p_tov = expected[:, rate_index["AST"]], expected[:, rate_index["TOV"]]
+    else:
+        p_ast, p_tov = params_all["rates"][:, rate_index["AST"]] * exact_exposure, params_all["rates"][:, rate_index["TOV"]] * exact_exposure
     ratio = {}
     for name in ("all", "intl_entrant"):
         mk = enough & (np.ones(len(ast), bool) if name == "all" else masks[name])
@@ -310,6 +400,47 @@ def fitted_model(run_payload: dict, run_dir):
     return load_fitted_model(Path(run_dir) / info["path"], expected_sha256=info["sha256"])
 
 
+def rebuild_rules(run_payload: dict, *, foreign: bool = False) -> dict:
+    """Keyword arguments for ``FoldDataset.build`` that reproduce a run's fitted preprocessing (review 2026-11-27): the
+    rules the run recorded (absent = the legacy rules of every earlier run) and, when stopping outcomes are excluded, the
+    stopping players from the same rule the trainer applied. On foreign tables the store already carries the artifact's
+    vocabulary, which is kept. Scripts that rebuild a run from tables pass ``**rebuild_rules(payload)`` and read the
+    vocabulary from the returned dataset's ``ds.store`` (under ``vocabulary="fitting_rows"`` it is the fold's own)."""
+    cfg = run_payload["config"]
+    prep = cfg.get("preprocessing")
+    stop_rule = None
+    if prep is not None:
+        if prep.get("stopping_outcomes") == "excluded":
+            cs = cfg.get("cross_stop") or {}
+            stop_rule = stop_player_rule(int(run_payload["fold"]), cs.get("stopping_half"), int(cs.get("folds", 2)))
+        if foreign:
+            prep = {**prep, "vocabulary": "all_rows"}
+    return {"preprocessing": prep, "stop_players": stop_rule}
+
+
+def check_rebuild(run_payload: dict, run_dir, ds) -> bool:
+    """For a run with a fitted-model artifact, require a dataset rebuilt from its training tables to carry exactly the
+    artifact's vocabulary, static vocabulary and normalizers (raises otherwise). A rebuild under the wrong preprocessing
+    rules can reproduce saved scores to ~1e-4, inside the export scripts' numerical tolerance, so the scores alone do not
+    catch it (2026-11-27). Returns False when the run has no artifact (nothing to compare)."""
+    fitted = fitted_model(run_payload, run_dir)
+    if fitted is None:
+        return False
+    fitted.check_preprocessing(vocab=ds.store.vocab, static_vocab=ds.static_vocab, normalizer=ds.normalizer,
+                               summary_normalizer=ds.summary_normalizer)
+    return True
+
+
+def rebuild_key(run_payload: dict) -> tuple:
+    """Hashable identity of ``rebuild_rules`` for scripts that share one rebuilt dataset among runs (part of their key)."""
+    cfg = run_payload["config"]
+    prep = cfg.get("preprocessing")
+    if prep is None:
+        return (None,)
+    cs = cfg.get("cross_stop") or {}
+    return (tuple(sorted(prep.items())), int(run_payload["fold"]), cs.get("stopping_half"), int(cs.get("folds", 2)))
+
+
 def _rebuild(run_payload: dict, tables_dir: Path, run_dir=None, *, allow_table_mismatch: bool = True):
     """Rebuild a run's evaluation data and network. Runs with a fitted-model artifact (D-095) restore their vocabulary,
     normalizer and weights from it: on the training tables the rebuilt preprocessing must equal the artifact's (else
@@ -331,8 +462,11 @@ def _rebuild(run_payload: dict, tables_dir: Path, run_dir=None, *, allow_table_m
     store = (fitted.store(tab["games"], dobs=dobs) if foreign else
              F.GameStore.from_frame(tab["games"], dobs=dobs, schema=fs, row_guard=row_guard(run_payload)))
     fold_season = int(run_payload["fold"])
-    fold = Fold(fold_season, "development" if fold_season <= 2023 else "selection")
+    fold = Fold(fold_season, "deployment" if cfg.get("deploy") else "development" if fold_season <= 2023 else "selection")
     rw = cfg.get("reconstruction_windows") or {}
+    # Review 2026-11-27: runs record their fitted-preprocessing rules (absent = the legacy rules of every earlier run) and
+    # are rebuilt with them; the stopping players come from the same rule the trainer applied. On foreign tables the store
+    # already carries the artifact's vocabulary, which is kept.
     ds = FoldDataset.build(tab, fold, store, test_cohort_players=test_players, index=player_index(tab["games"]),
                            seed=int(run_payload["seed"]), exclude_assumed_zeros=bool(cfg.get("exclude_assumed_zeros", False)),
                            k_values=tuple(rw.get("k_values", (1, 2, 3))), max_years=rw.get("max_years", 4),
@@ -340,14 +474,11 @@ def _rebuild(run_payload: dict, tables_dir: Path, run_dir=None, *, allow_table_m
                            label_scope=cfg.get("label_scope", "all"),
                            weighting=cfg.get("weighting", "player_balanced"), first_year_share=cfg.get("first_year_share"),
                            normalizer_exclusion=normalizer_exclusion(run_payload, run_dir),
-                           backward_reader=rw.get("reader", "latest"))      # D-109: runs record their reconstruction reader
+                           backward_reader=rw.get("reader", "latest"),      # D-109: runs record their reconstruction reader
+                           **rebuild_rules(run_payload, foreign=foreign))
+    store = ds.store
     if fitted is not None:
-        if foreign:      # other tables (explicitly allowed): apply the model's own preprocessing to them
-            import dataclasses
-            ds = dataclasses.replace(ds, normalizer=fitted.normalizer, static_vocab=fitted.static_vocab)
-        else:            # the training tables: the rebuilt preprocessing must be the fitted one
-            fitted.check_preprocessing(vocab=store.vocab, static_vocab=ds.static_vocab, normalizer=ds.normalizer)
-        return tab, ds, fitted.build_model()
+        return tab, restore_preprocessing(ds, fitted, foreign=foreign), fitted.build_model()
     vocab_sizes = [len(store.vocab[c]) for c in F.CATEGORICAL]
     static_sizes = [len(v) for v in ds.static_vocab.values()]
     kind = run_payload.get("model", "tower")
@@ -361,9 +492,52 @@ def _rebuild(run_payload: dict, tables_dir: Path, run_dir=None, *, allow_table_m
     return tab, ds, model
 
 
+def restore_preprocessing(ds: FoldDataset, fitted, *, foreign: bool) -> FoldDataset:
+    """The dataset with the fitted model's preprocessing. On other tables (``foreign``) the artifact's normalizer, static
+    vocabulary and — when it carries them (artifacts from 2026-11-27) — summary statistics replace the rebuilt ones, so
+    adding an unrelated player to the tables cannot move a player's standardized inputs. On the training tables the
+    rebuilt preprocessing must equal the artifact's, else the call fails."""
+    import dataclasses
+    if foreign:
+        extra = {"summary_normalizer": fitted.summary_normalizer} if fitted.summary_normalizer is not None else {}
+        return dataclasses.replace(ds, normalizer=fitted.normalizer, static_vocab=fitted.static_vocab, **extra)
+    fitted.check_preprocessing(vocab=ds.store.vocab, static_vocab=ds.static_vocab, normalizer=ds.normalizer,
+                               summary_normalizer=ds.summary_normalizer)
+    return ds
+
+
+def _publish_report(run: Path, table: pd.DataFrame, report: dict) -> None:
+    """Write per_player_predictions.csv and report.json together (review 2026-11-27, finding 9): both are staged in a
+    private directory and then linked into the run directory without overwriting; if the second link fails the first is
+    removed, so a failed or repeated report leaves an earlier pair byte-for-byte intact and never a mixed pair."""
+    import os
+    import shutil
+    import tempfile
+    from ..serialization import encode_nonfinite
+    csv_path, json_path = run / "per_player_predictions.csv", run / "report.json"
+    existing = [p.name for p in (csv_path, json_path) if p.exists()]
+    if existing:
+        raise FileExistsError(f"Refusing to overwrite the report outputs {existing} in {run}")
+    staging = Path(tempfile.mkdtemp(prefix=".report_staging_", dir=run))
+    try:
+        table.to_csv(staging / csv_path.name, index=False)
+        write_manifest(staging / json_path.name, encode_nonfinite(report))
+        os.link(staging / csv_path.name, csv_path)                 # fails, changing nothing, if the file appeared meanwhile
+        try:
+            os.link(staging / json_path.name, json_path)
+        except BaseException:
+            csv_path.unlink(missing_ok=True)
+            raise
+    finally:
+        shutil.rmtree(staging, ignore_errors=True)
+
+
 def report_run(*, run: Path, tables: Path, compare: Path | None = None, draws: int = 100, n_rescore: int = 25,
                batch_size: int = 256, seed: int = 20260901, allow_table_mismatch: bool = False) -> dict:
     run = Path(run)
+    for name in ("per_player_predictions.csv", "report.json"):     # fail before any work, and before writing anything (finding 9)
+        if (run / name).exists():
+            raise FileExistsError(f"Refusing to overwrite {run / name}: a report of this run exists")
     payload = load_manifest(run / "run.json")
     per_unit = pd.read_csv(run / "per_unit.csv")
     tab, ds, model = _rebuild(payload, tables, run, allow_table_mismatch=allow_table_mismatch)
@@ -376,15 +550,8 @@ def report_run(*, run: Path, tables: Path, compare: Path | None = None, draws: i
     masks = cohort_masks(units)
     lik = DifferentiableSeasonLikelihood(None, quadrature_nodes=int(payload["numerical"]["eval_quadrature"]["nodes"])
                                          if "numerical" in payload else 32)
-    # Per-row parameters and likelihood components.
-    PARAM_KEYS = ("pi_g", "alpha_g", "beta_g", "alpha_j", "beta_j", "nu", "alpha_m", "beta_m", "pi_m",
-                  "rates", "dispersions", "makes_alpha", "makes_beta")
-    if getattr(model, "architecture", {}).get("volume_law"):                         # D-130
-        PARAM_KEYS += ("makes_gamma", "makes_center")
-    if getattr(model, "architecture", {}).get("linked_law"):                         # D-147
-        PARAM_KEYS += ("minutes_link", "rate_gamma")
-    if getattr(model, "architecture", {}).get("conditional_law"):                    # D-147 amendment
-        PARAM_KEYS += tuple(CL.SHAPES)
+    # Per-row parameters and likelihood components (each model's own law: D-130, D-147, D-147 amendment).
+    PARAM_KEYS = parameter_keys(model)
     COMP_KEYS = ("total", "participation", "games_given_participation", "starts", "rest")
     params_all = {k: [] for k in PARAM_KEYS}
     comps = {k: [] for k in COMP_KEYS}
@@ -462,18 +629,14 @@ def report_run(*, run: Path, tables: Path, compare: Path | None = None, draws: i
         delta = nll_compare - nll
         paired = {"compare_run": str(compare), "compare_model": other_payload.get("model", "tower"), "compare_arm": other_payload.get("arm"),
                   "definition": "marginal nll(compare) - marginal nll(this run) per player-season; positive favours this run",
-                  **_paired(delta, masks)}
+                  **_paired(delta, masks, nll, nll_compare)}
         delta_disagreement = np.abs(delta)
         compare_components = component_diagnostics(lik, other_examples, other_model, None, units, masks, batch_size=batch_size, cohorts_only=True)
-        other_params = {k: [] for k in PARAM_KEYS}
-        with torch.no_grad():
-            for group in _batches(other_examples, batch_size, None):
-                p = other_model(F.collate(group))
-                for k in other_params:
-                    if k in p:                                   # the comparison model may not carry the volume law (D-130)
-                        other_params[k].append(p[k].detach())
-        other_params = {k: torch.cat(v).numpy() for k, v in other_params.items() if v}
-    baseline_paired = _paired(nll_baseline - nll, masks)
+        # The comparison model's parameters by ITS OWN law (review 2026-11-27): a volume-aware, linked or conditional law of
+        # the comparison checkpoint alone is kept in its predictive simulation, as its log score already used it.
+        other_params = model_parameters(other_model, other_examples, batch_size)
+    with np.errstate(invalid="ignore"):
+        baseline_paired = _paired(nll_baseline - nll, masks, nll, nll_baseline)
     # Paired component differences against the comparison model (compare − this run), per cohort.
     component_paired = None
     if compare_components is not None:
@@ -505,23 +668,9 @@ def report_run(*, run: Path, tables: Path, compare: Path | None = None, draws: i
     schedules = units["scheduled_games"].values.astype(int)
 
     def predictive(params, seed_offset):
-        rr = np.random.default_rng(seed + seed_offset)
         # Shot volume and makes for twos and threes are forecast outputs in their own right (user, 2026-11-16): the same
         # simulated seasons, so the existing columns are unchanged.
-        pred = {"games": [], "minutes": [], "points": [], "fg2a": [], "fg2m": [], "fg3a": [], "fg3m": []}
-        lo = {k: [] for k in pred}
-        hi = {k: [] for k in pred}
-        for i in range(len(units)):
-            sm = SeasonModel(row_parameters(params, i))
-            samples = [sm.sample(int(schedules[i]), rr) for _ in range(draws)]
-            for k, values in (("games", [s.games for s in samples]), ("minutes", [s.recorded_minutes for s in samples]),
-                              ("points", [s.points for s in samples]), ("fg2a", [s.counts["A2"] for s in samples]), ("fg2m", [s.counts["K2"] for s in samples]),
-                              ("fg3a", [s.counts["A3"] for s in samples]), ("fg3m", [s.counts["K3"] for s in samples])):
-                arr = np.asarray(values, dtype=float)
-                pred[k].append(arr.mean())
-                lo[k].append(np.quantile(arr, 0.05))
-                hi[k].append(np.quantile(arr, 0.95))
-        return pred, lo, hi
+        return simulate_predictive(params, schedules, draws, seed + seed_offset)
 
     pred, lo, hi = predictive(params_all, 0)
     observed = {"games": units["games_played"].values.astype(float), "minutes": units["minutes"].values.astype(float),
@@ -559,7 +708,6 @@ def report_run(*, run: Path, tables: Path, compare: Path | None = None, draws: i
         pred_c, lo_c, hi_c = predictive(other_params, 1)
         attach("compare", other_params, pred_c, lo_c, hi_c)
         table["nll_compare"] = nll_compare
-    table.to_csv(run / "per_player_predictions.csv", index=False)
     supporting = {}
     for k in pred:
         p_, l_, h_ = map(np.asarray, (pred[k], lo[k], hi[k]))
@@ -587,7 +735,8 @@ def report_run(*, run: Path, tables: Path, compare: Path | None = None, draws: i
         ref = SeasonModel(row_parameters(params_all, i), lik.kernel, lik.accuracy).log_prob(outcome, int(schedules[i]))
         tm = float(torch_marginal[j])
         rescored.append({"unit_id": u["unit_id"], "torch_marginalized": tm, "reference_marginalized": float(ref),
-                         "torch_conditioned_on_observed_overtime": float(comps["total"][i]), "reported_marginal_nll": float(nll[i]),
+                         # review 2026-11-27: the conditioned score of this function, not the marginal a second time
+                         "torch_conditioned_on_observed_overtime": float(-nll_conditioned[i]), "reported_marginal_nll": float(nll[i]),
                          "overtime_known": bool(units.iloc[i]["overtime_known"]),
                          "abs_diff": float(abs(ref - tm)) if np.isfinite(ref) and np.isfinite(tm) else None})
     diffs = [r["abs_diff"] for r in rescored if r["abs_diff"] is not None]
@@ -599,7 +748,9 @@ def report_run(*, run: Path, tables: Path, compare: Path | None = None, draws: i
     counts = payload["counts"]
     population = {"training": {"forward_units": counts["train_forward"], "reconstruction_windows": counts["train_reconstruction"],
                                "stop_units": counts["stop_units"]},
-                  "evaluation": {name: int(masks[name].sum()) for name in STRATA} | {"all": int(len(units))}}
+                  "evaluation": {name: int(masks[name].sum()) for name in STRATA} | {"all": int(len(units))},
+                  # review 2026-11-27: the strata's definition and how many units the model sees no game of
+                  "cohort_definition": history_cohort_summary(units, ds.visible_history_counts())}
     games_cols = set(tab["games"].columns)
     reproducibility = {"tables": str(tables), "tables_manifest_sha256": tab["manifest"].get("payload_sha256"),
                        "tables_check": tab["tables_check"], "row_guard": row_guard(payload),
@@ -622,9 +773,13 @@ def report_run(*, run: Path, tables: Path, compare: Path | None = None, draws: i
     summary = {"fold": payload["fold"], "arm": payload["arm"], "model": payload.get("model", "tower"),
                "forecast_definition": payload["config"].get("schedule", "realized_S_scenario"),
                "score_definition": "marginal NLL of (G, J, M, B), overtime summed out",
-               "nll_mean": float(nll[finite].mean()), "nll_baseline_mean": float(nll_baseline[finite].mean()),
-               "nll_conditioned_mean": float(nll_conditioned[finite].mean()),
-               "nll_compare_mean": float(nll_compare[finite].mean()) if nll_compare is not None else None,
+               # Review 2026-11-27: means over every evaluation unit (an infinite score makes them "+inf"); the zero-probability
+               # units are counted, and the finite-row mean of this run is kept under its own name.
+               "n_units": int(len(nll)), "zero_probability_units": int(np.isposinf(nll).sum()),
+               "nll_mean": float(nll.mean()), "nll_mean_finite_rows": float(nll[finite].mean()) if finite.any() else None,
+               "nll_baseline_mean": float(nll_baseline.mean()),
+               "nll_conditioned_mean": float(nll_conditioned.mean()),
+               "nll_compare_mean": float(nll_compare.mean()) if nll_compare is not None else None,
                "paired_vs_compare": {k: v for k, v in paired.items() if k in ("all", "intl_entrant", "first_year", "later_year_intl")} if paired else None,
                "paired_vs_baseline": {k: baseline_paired[k] for k in ("all", "intl_entrant", "first_year", "later_year_intl")},
                "participation_brier": calibration["brier"], "reference_max_abs_diff": numerical["reference_rescoring"]["max_abs_diff_nats"]}
@@ -636,5 +791,5 @@ def report_run(*, run: Path, tables: Path, compare: Path | None = None, draws: i
               "decomposition": decomposition, "assumed_zero_units_in_evaluation": int(assumed.sum()),
               "participation_calibration": calibration, "supporting_performance": supporting, "draws": draws,
               "numerical": numerical, "reproducibility": reproducibility, "evaluation_by_cohort": payload["evaluation"]}
-    write_manifest(run / "report.json", report)
+    _publish_report(run, table, report)
     return report

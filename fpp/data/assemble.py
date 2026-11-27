@@ -491,7 +491,14 @@ def _attach_intl_strength(team, ratings, bucket_end, lag_days):
 
 
 def _attach_team_history(team, history, leagues, bucket_end, lag_days):
-    """Record and placement per team-season; the league's own row is preferred, else the fullest."""
+    """Record and placement per team-season; the league's own row is preferred, else the fullest.
+
+    Each value is dated by the competition it comes from (review 2026-11-27, finding 3). The league's own record is a
+    fact at the end of the game's league-season; a fallback record (the team's fullest record of the season, from
+    another competition) is a fact at the end of ITS league-season, so it carries that league's end date, and a fallback
+    whose league or end date is unknown is left missing: its availability cannot be established. Before, the fallback
+    took the end date of the league where the game was played, so a June tournament game could read the final standings
+    of a league ending in November. The record is taken whole from one source (record and placement share one date)."""
     h = history.copy()
     h["Season"] = h["Season"].astype(str).str[-4:].astype("int64", errors="ignore")
     h = h[pd.to_numeric(h["Season"], errors="coerce").notna()]
@@ -504,23 +511,36 @@ def _attach_team_history(team, history, leagues, bucket_end, lag_days):
     h = h.merge(names, on="key", how="left")
     h = h.sort_values(["TeamID", "Season", "games"], ascending=[True, True, False])
     exact = h.dropna(subset=["LeagueID"]).drop_duplicates(["TeamID", "Season", "LeagueID"])
-    fullest = h.drop_duplicates(["TeamID", "Season"])[["TeamID", "Season", "winpct", "placement"]]
+    fullest = h.drop_duplicates(["TeamID", "Season"])[["TeamID", "Season", "LeagueID", "winpct", "placement"]]
     exact = exact[["TeamID", "Season", "LeagueID", "winpct", "placement"]].rename(columns={"winpct": "x_winpct", "placement": "x_placement"})
     exact["LeagueID"] = exact["LeagueID"].astype("int64")
+    exact["x_hit"] = True
+    # The fallback's own league-season end (NaT when its league is unknown or has no dated bucket).
+    ends = bucket_end.assign(_src_league=pd.to_numeric(bucket_end["LeagueID"], errors="coerce").astype("float64"))
+    ends = ends[["_src_league", "Season", "bucket_end"]].rename(columns={"bucket_end": "f_end"}).drop_duplicates(["_src_league", "Season"])
+    fullest = fullest.assign(_src_league=pd.to_numeric(fullest["LeagueID"], errors="coerce").astype("float64")).drop(columns=["LeagueID"])
+    fullest = fullest.merge(ends.dropna(subset=["_src_league"]), on=["_src_league", "Season"], how="left")
+    fullest.loc[fullest["_src_league"].isna(), "f_end"] = pd.NaT
+    fullest = fullest.drop(columns=["_src_league"])
 
     def attach(frame, id_col, prefix):
         frame = frame.merge(exact.rename(columns={"TeamID": id_col}), on=[id_col, "LeagueID", "Season"], how="left")
         frame = frame.merge(fullest.rename(columns={"TeamID": id_col, "winpct": "f_winpct", "placement": "f_placement"}), on=[id_col, "Season"], how="left")
-        frame[f"{prefix}_hist_winpct"] = frame["x_winpct"].where(frame["x_winpct"].notna(), frame["f_winpct"])
-        frame[f"{prefix}_hist_placement"] = frame["x_placement"].where(frame["x_placement"].notna(), frame["f_placement"])
-        return frame.drop(columns=["x_winpct", "x_placement", "f_winpct", "f_placement"])
+        hit = frame["x_hit"].astype("boolean").fillna(False).to_numpy(dtype=bool)
+        dated = pd.to_datetime(frame["f_end"]).notna().to_numpy()
+        frame[f"{prefix}_hist_winpct"] = np.where(hit, frame["x_winpct"], np.where(dated, frame["f_winpct"], np.nan))
+        frame[f"{prefix}_hist_placement"] = np.where(hit, frame["x_placement"], np.where(dated, frame["f_placement"], np.nan))
+        frame[f"_{prefix}_exact"] = hit
+        frame[f"_{prefix}_fallback_end"] = pd.to_datetime(frame["f_end"]).where(~hit & dated)
+        return frame.drop(columns=["x_winpct", "x_placement", "x_hit", "f_winpct", "f_placement", "f_end"])
 
     team = attach(team, "opp_id", "opp")
     team = attach(team, "TeamID", "team")
     team = team.merge(bucket_end, on=["LeagueID", "Season"], how="left")
-    team["opp_hist_available"] = team["bucket_end"] + pd.Timedelta(days=lag_days)
-    team["team_hist_available"] = team["opp_hist_available"]   # both teams' records are season-end facts
-    return team.drop(columns=["bucket_end"])
+    for prefix in ("opp", "team"):          # both teams' records are season-end facts of the competition they come from
+        end = pd.to_datetime(team["bucket_end"]).where(team[f"_{prefix}_exact"], team[f"_{prefix}_fallback_end"])
+        team[f"{prefix}_hist_available"] = end + pd.Timedelta(days=lag_days)
+    return team.drop(columns=["bucket_end", "_opp_exact", "_opp_fallback_end", "_team_exact", "_team_fallback_end"])
 
 
 # --------------------------------------------------------------------------- #
@@ -993,8 +1013,14 @@ SUMMARY_LEVELS = ("LOWER", "D1", "INTL")
 SUMMARY_END = {"LOWER": "04-30", "D1": "04-30", "INTL": "06-30"}      # conventional season ends (D-066); released the next day
 
 
-def season_summaries_table(stores: Stores, games: pd.DataFrame, lower_lines: pd.DataFrame | None) -> pd.DataFrame | None:
-    """The ``season_summaries`` table: counts, level, competition, period end and release date (end + 1 day, A1)."""
+def season_summaries_table(stores: Stores, games: pd.DataFrame, lower_lines: pd.DataFrame | None,
+                           periods: pd.DataFrame | None = None) -> pd.DataFrame | None:
+    """The ``season_summaries`` table: counts, level, competition, period end and release date (end + 1 day, A1).
+
+    International totals are dated by their competition-season (review 2026-11-27): the end of the league-season's dated
+    period in ``periods`` (source ``intl``). A conventional 30 June end released 1 July could expose the final totals of a
+    competition still running at the forecast cutoff; a total whose competition-season has no dated period cannot be
+    shown to be available and is left out. College seasons keep the conventional 30 April end (D-066)."""
     parts = []
     if lower_lines is not None and len(lower_lines):
         p = lower_lines[["player_id", "season"] + [c for c in SUMMARY_COUNTS if c in lower_lines.columns]].copy()
@@ -1030,6 +1056,19 @@ def season_summaries_table(stores: Stores, games: pd.DataFrame, lower_lines: pd.
     out["season"] = out["season"].astype("int64"); out["player_id"] = out["player_id"].astype("int64")
     out["competition_id"] = out["competition_id"].astype("int64")
     out["period_end"] = pd.to_datetime(out["season"].astype(str) + "-" + out["level"].map(SUMMARY_END))
+    intl = (out["level"] == "INTL").to_numpy()
+    if intl.any():
+        dated = pd.DataFrame(columns=["competition_id", "season", "end"])
+        if periods is not None and len(periods):
+            p = periods[periods["source"] == "intl"]
+            dated = (p.assign(competition_id=pd.to_numeric(p["competition_id"], errors="coerce"), end=pd.to_datetime(p["end"]))
+                     .dropna(subset=["competition_id", "end"]).groupby(["competition_id", "season"], as_index=False)["end"].max())
+            dated["competition_id"] = dated["competition_id"].astype("int64")
+            dated["season"] = dated["season"].astype("int64")
+        ends = (out[["competition_id", "season"]].merge(dated, on=["competition_id", "season"], how="left")["end"].to_numpy()
+                if len(dated) else np.full(len(out), np.datetime64("NaT"), dtype="datetime64[ns]"))
+        out.loc[intl, "period_end"] = pd.to_datetime(ends[intl])
+        out = out[~(intl & pd.isna(ends))].copy()          # no dated competition-season: availability unknown, left out
     out["release_date"] = out["period_end"] + pd.Timedelta(days=1)
     out["channel"] = np.where(out["level"] == "INTL", "intl", "ncaa")
     out = out.sort_values(["player_id", "period_end", "level", "competition_id"]).reset_index(drop=True)
@@ -1356,7 +1395,7 @@ def build_units(stores: Stores, ncaa_games: pd.DataFrame, team_games: pd.DataFra
 RANKINGS_FIRST_CLASS = 2003      # first 247 class in recruiting_rankings
 
 
-def recruit_status(units: pd.DataFrame) -> pd.Series:
+def recruit_status(units: pd.DataFrame, games_pathway: pd.Series | None = None) -> pd.Series:
     """Why a unit has or lacks a recruiting rank (D-049), so the model never reads "never evaluated" as "evaluated
     and left out":
 
@@ -1369,12 +1408,18 @@ def recruit_status(units: pd.DataFrame) -> pd.Series:
     * ``class_not_covered`` — the player's class predates the rankings in our data;
     * ``unranked_domestic`` — none of the above: a US or Canadian pathway player in a covered class whom the
       services did not rank.
+
+    ``games_pathway`` (review 2026-11-27, finding 2) replaces the game part of the international pathway — any club or
+    non-USA national-team game released by the unit's cutoff — with a flag computed from a restricted history (the
+    strict control's admissible games); the nationality part is unchanged.
     """
     rank = units["recruit_national_rank"].notna()
     rated = units["recruit_composite_score"].notna() | units["recruit_star_rating"].notna()
     nat = units["nationality"].astype("string").fillna("")
     foreign_only = (nat != "") & ~nat.str.contains("United States|Canada", regex=True)
-    intl_path = (units["n_intl_games"] > 0) | (units["n_national_nonusa_games"] > 0) | foreign_only
+    games_path = ((units["n_intl_games"] > 0) | (units["n_national_nonusa_games"] > 0) if games_pathway is None
+                  else games_pathway.reindex(units.index).fillna(False).astype(bool))
+    intl_path = games_path | foreign_only
     first_class = units["season"] - units["ncaa_seasons_completed"].fillna(0) - 1
     status = np.select([rank, rated, intl_path, first_class < RANKINGS_FIRST_CLASS],
                        ["ranked", "rated_not_ranked", "not_rankable_international", "class_not_covered"], "unranked_domestic")
@@ -1501,20 +1546,26 @@ def _evidence_profile(units: pd.DataFrame, games: pd.DataFrame) -> pd.DataFrame:
     for col in strength_cols:                     # tables built before D-039 carry no own-team uncertainty
         if col not in g:
             g[col] = np.nan
+    from .folds import UNRESOLVED_GUARD
+    guard = g["season_guard"].astype(str) if "season_guard" in g else pd.Series("", index=g.index)
     g = g[["player_id", "source", "date", "release_date", "minutes", "competition_id", "team_is_usa", "season", *strength_cols]]
+    g["visible"] = (guard != UNRESOLVED_GUARD).to_numpy()
     g["team_strength_available"] = pd.to_datetime(g["team_strength_available"])
     g = g.sort_values(["player_id", "release_date"])
     per_player = {p: grp for p, grp in g.groupby("player_id")}
     names = ["n_intl_games", "n_national_games", "n_national_nonusa_games", "n_event_games", "n_ncaa_prior_games",
              "tracked_minutes", "n_competitions", "first_tracked_date", "last_tracked_date", "days_since_last_tracked",
              # D-039: strength of the most recent pre-cutoff international team whose rating is available by the cutoff.
-             "last_team_adj_o", "last_team_adj_d", "last_team_adj_pace", "last_team_adj_o_sd", "last_team_adj_d_sd", "last_team_strength_date"]
+             "last_team_adj_o", "last_team_adj_d", "last_team_adj_pace", "last_team_adj_o_sd", "last_team_adj_d_sd", "last_team_strength_date",
+             # Review 2026-11-27: the non-NCAA games a guarded model can see (the counts above, and the cohort flags built from
+             # them, include rows whose competition period the D-028 guard could not resolve, which D-095 removes from inputs).
+             "n_visible_history_games"]
     empty_strength = [np.nan, np.nan, np.nan, np.nan, np.nan, pd.NaT]
     rows = []
     for player, cutoff, season in zip(units["player_id"], units["forecast_cutoff"], units["season"]):
         grp = per_player.get(player)
         if grp is None:
-            rows.append([0, 0, 0, 0, 0, 0.0, 0, pd.NaT, pd.NaT, np.nan, *empty_strength])
+            rows.append([0, 0, 0, 0, 0, 0.0, 0, pd.NaT, pd.NaT, np.nan, *empty_strength, 0])
             continue
         k = int(np.searchsorted(grp["release_date"].values, np.datetime64(cutoff), side="right"))
         before = grp.iloc[:k]
@@ -1532,7 +1583,8 @@ def _evidence_profile(units: pd.DataFrame, games: pd.DataFrame) -> pd.DataFrame:
                      int(((src == "national") & ~before["team_is_usa"].astype(bool).values).sum()), int((src == "events").sum()),
                      ncaa_prior, float(other["minutes"].fillna(0).sum()), int(other["competition_id"].nunique()),
                      other["date"].min() if len(other) else pd.NaT, other["date"].max() if len(other) else pd.NaT,
-                     float((cutoff - other["date"].max()).days) if len(other) else np.nan, *strength])
+                     float((cutoff - other["date"].max()).days) if len(other) else np.nan, *strength,
+                     int(other["visible"].sum())])
     return pd.concat([units, pd.DataFrame(rows, columns=names, index=units.index)], axis=1)
 
 
@@ -1673,7 +1725,7 @@ def build_tables(stores: Stores, *, seasons=(2003, 2026), lag_days: int = 1, gap
         changed = units["role"].astype(object).to_numpy() != units["role_upstream"].astype(object).to_numpy()
         audit["role_normalized_to_freshman"] = {int(s): int(n) for s, n in units.loc[changed].groupby("season").size().items()}
     audit["feature_blocks"] = block_coverage(units, games)
-    summaries = season_summaries_table(stores, games, aux.get("lower_division_lines"))          # D-139
+    summaries = season_summaries_table(stores, games, aux.get("lower_division_lines"), periods)  # D-139; dated intl seasons
     if summaries is not None:
         aux["season_summaries"] = summaries
         audit["season_summaries"] = {f"{lv}:{ch}": int(n) for (lv, ch), n in summaries.groupby(["level", "channel"]).size().items()}

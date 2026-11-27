@@ -552,8 +552,12 @@ class MakesFactorLikelihood:
         counts = batch.counts
         total = torch.zeros(len(counts), dtype=DTYPE)
         for h, (make, attempt) in enumerate(MAKE_ATTEMPTS.items()):
-            total = total + beta_binomial_logpmf(counts[:, ci[make]], counts[:, ci[attempt]],
-                                                 params["makes_alpha"][:, h].to(DTYPE), params["makes_beta"][:, h].to(DTYPE))
+            al, be = params["makes_alpha"][:, h].to(DTYPE), params["makes_beta"][:, h].to(DTYPE)
+            if "makes_gamma" in params:      # D-130: the attempt-conditioned shapes, as the season likelihood (review 2026-11-27)
+                from .model.torch_likelihood import volume_makes
+                al, be = volume_makes(al, be, counts[:, ci[attempt]].to(DTYPE), params["makes_gamma"][:, h].to(DTYPE),
+                                      params["makes_center"][:, h].to(DTYPE))
+            total = total + beta_binomial_logpmf(counts[:, ci[make]], counts[:, ci[attempt]], al, be)
         return total, None
 
 

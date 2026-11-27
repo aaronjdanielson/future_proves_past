@@ -25,8 +25,10 @@ torch form (for training), built from the same constants so that the two agree t
 from __future__ import annotations
 
 from math import exp, isfinite, log, tanh
+from typing import TYPE_CHECKING
 
-import torch
+if TYPE_CHECKING:                        # PyTorch is optional (review 2026-11-27): the float form serves the NumPy/SciPy model,
+    import torch                         # which imports this module; the torch form imports it when first called
 
 KNOTS = (0.0, 0.25, 0.75, 1.0)          # hats kept; the hat at 0.5 is left out
 HAT_HALF_WIDTH = 0.25
@@ -94,16 +96,21 @@ def check_coefficients(value, shape: tuple[int, int], name: str) -> tuple[tuple[
 # ------------------------------------------------------------------------------------------------------ torch form
 def hats_t(x: torch.Tensor) -> torch.Tensor:
     """[..., len(KNOTS)] hat values at x [...]."""
+    import torch
     k = torch.tensor(KNOTS, dtype=x.dtype, device=x.device)
     return (1.0 - (x.clamp(0.0, 1.0)[..., None] - k).abs() / HAT_HALF_WIDTH).clamp(min=0.0)
 
 
-def starts_features_t(games: torch.Tensor, schedule: torch.Tensor, dtype=torch.float64) -> torch.Tensor:
+def starts_features_t(games: torch.Tensor, schedule: torch.Tensor, dtype=None) -> torch.Tensor:
+    import torch
+    dtype = torch.float64 if dtype is None else dtype
     g, s = games.to(dtype), schedule.to(dtype)
     return torch.cat([hats_t(g / s.clamp(min=1.0)), (games == schedule).to(dtype)[..., None]], dim=-1)
 
 
-def minutes_features_t(games: torch.Tensor, starts: torch.Tensor, schedule: torch.Tensor, dtype=torch.float64) -> torch.Tensor:
+def minutes_features_t(games: torch.Tensor, starts: torch.Tensor, schedule: torch.Tensor, dtype=None) -> torch.Tensor:
+    import torch
+    dtype = torch.float64 if dtype is None else dtype
     g, j, s = games.to(dtype), starts.to(dtype), schedule.to(dtype)
     flags = torch.stack([(starts == 0), (starts == games), (games == schedule)], dim=-1).to(dtype)
     return torch.cat([hats_t(g / s.clamp(min=1.0)), hats_t(j / g.clamp(min=1.0)), flags], dim=-1)
@@ -112,11 +119,13 @@ def minutes_features_t(games: torch.Tensor, starts: torch.Tensor, schedule: torc
 def rate_shift_t(latent_minutes: torch.Tensor, games: torch.Tensor, coefficients: torch.Tensor,
                  regulation_minutes: float = 40.0) -> torch.Tensor:
     """Log-rate shifts [B, K, N_RATES] at latent minutes [B, K] for appearances [B] and coefficients [B, N_RATES, 4]."""
+    import torch
     x = latent_minutes / (regulation_minutes * games.to(latent_minutes.dtype).clamp(min=1.0)[:, None])
     return bounded_t(torch.einsum("bkf,brf->bkr", hats_t(x), coefficients))
 
 
 def bounded_t(s: torch.Tensor) -> torch.Tensor:
+    import torch
     return SHIFT_BOUND * torch.tanh(s / SHIFT_BOUND)
 
 
@@ -124,6 +133,7 @@ def shifted_shapes_t(alpha: torch.Tensor, beta: torch.Tensor, mean_shift: torch.
                      floor: float) -> tuple[torch.Tensor, torch.Tensor]:
     """The tensor form of ``shifted_shapes``. No short cut at zero shift, so gradients reach the coefficients there; at
     zero shift the result equals the inputs to rounding."""
+    import torch
     q = torch.sigmoid(alpha.log() - beta.log() + mean_shift).clamp(*_Q_BOUNDS)
     kappa = (alpha + beta) * torch.exp(concentration_shift)
     return (q * kappa).clamp(min=floor), ((1.0 - q) * kappa).clamp(min=floor)

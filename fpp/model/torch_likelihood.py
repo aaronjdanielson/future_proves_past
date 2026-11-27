@@ -479,12 +479,15 @@ class DifferentiableSeasonLikelihood:
             return torch.maximum(first + 1, needed + 1 + margin)
 
     # -- one overtime component: log of (1-pi_m)∫cell + atom, per element ----------
-    def _component(self, batch: SeasonBatch, maximum: torch.Tensor, c: dict, production: bool = True, moment: bool = False):
+    def _component(self, batch: SeasonBatch, maximum: torch.Tensor, c: dict, production: bool = True, moment=False):
         """With ``production=False`` the integrand is the minutes density alone (P ≡ 1), giving the
         marginal probability of the recorded minutes given games and overtime; the difference between
         the two is the exact log probability of the counts given the observed opportunity. With
         ``moment=True`` the integrand is additionally multiplied by the latent fraction u (the atom
-        sits at u = 1), so that exp(moment − opportunity) is E[u | G, O, M]."""
+        sits at u = 1), so that exp(moment − opportunity) is E[u | G, O, M]. A callable ``moment``
+        (review 2026-11-27) is log f(m, games, c) at latent minutes m [B, K]; the integrand, atom
+        included, is multiplied by f."""
+        log_f = moment if callable(moment) else None
         B = len(batch)
         # Rows without a valid cell are masked out below; they still flow through
         # every piece, so give them a benign interior placeholder cell rather
@@ -538,6 +541,8 @@ class DifferentiableSeasonLikelihood:
                 out = stacked[:, piece * K:(piece + 1) * K]
             else:
                 out = self._production_logpmf(batch.counts, maximum[:, None] * u, games, c)
+            if log_f is not None:
+                return out + log_f(maximum[:, None] * u, games, c)
             return out + torch.log(u.clamp(min=1e-300)) if moment else out
 
         # Piece A: interior cells (0 < lo, hi < 1), plain Gauss-Legendre in u.
@@ -579,6 +584,8 @@ class DifferentiableSeasonLikelihood:
             prod_max = stacked[:, 3 * K]
         else:
             prod_max = self._production_logpmf(batch.counts, maximum[:, None], games, c).squeeze(1)
+        if log_f is not None:
+            prod_max = prod_max + log_f(maximum[:, None], games, c).squeeze(1)
         atom_log = torch.where(atom_t, torch.log(pi_m) + _finite_log(prod_max), zero)
         return torch.where(valid_t, torch.logaddexp(continuous, atom_log), zero)
 
@@ -648,8 +655,36 @@ class DifferentiableSeasonLikelihood:
         expected = torch.exp(moment - opp)
         return torch.where(batch.games > 0, expected, torch.zeros_like(expected))
 
+    def expected_counts_given_opportunity(self, batch: SeasonBatch, params: dict | None = None, margin: int = 8) -> torch.Tensor:
+        """[B, R] E[(M*/L) · rate_r(M*) | G, J, M, x] per rate (RATE_NAMES order), production excluded from the weights: the
+        conditional count mean at the observed opportunity. Under the reference law the rate does not depend on the latent
+        minutes and this is rate_r · E[M* | G, J, M, x] / L; under the linked (D-147) and conditional (D-147 amendment) laws
+        it does, and the product is integrated over the latent minutes (review 2026-11-27). The overtime sum runs, per row,
+        over the terms the adaptive first-moment pass needed plus ``margin``; numerator and denominator use the same terms.
+        Zero-game rows return zero."""
+        B = len(batch)
+        c0 = expand_parameters(self.model.constrained() if params is None else params, B)
+        _, diag = self.log_prob(batch, params=params, production=False, moment=True)
+        terms = diag.overtime_terms_per_row.to(torch.long) + int(margin)
+        opp, _ = self.log_prob(batch, overtime_terms=terms, params=params, production=False)
+        L = self.regulation()
+        out = []
+        for r in range(len(RATE_NAMES)):
+            def log_f(m, games, c, r=r):
+                lf = torch.log((m / L).clamp(min=1e-300))
+                if "rate_gamma" in c:
+                    share = m / (L * games.to(DTYPE).clamp(min=1.0)[:, None])
+                    lf = lf + c["rate_gamma"][:, r, None] * (torch.log(share.clamp(min=1e-12)) - RATE_SHARE_CENTER)
+                if "cond_rates" in c:
+                    lf = lf + CL.rate_shift_t(m, games, c["cond_rates"], L)[:, :, r]
+                return lf
+            num, _ = self.log_prob(batch, overtime_terms=terms, params=params, production=False, moment=log_f)
+            out.append(c0["rates"][:, r] * torch.exp(num - opp))
+        expected = torch.stack(out, dim=1)
+        return torch.where((batch.games > 0)[:, None], expected, torch.zeros_like(expected))
+
     def log_prob(self, batch: SeasonBatch, overtime_terms=None, params: dict | None = None, production: bool = True,
-                 moment: bool = False):
+                 moment=False):
         """Return ([B] log probabilities, BatchDiagnostics).
 
         Overtime is summed per row until that row meets the registered bound
@@ -674,6 +709,9 @@ class DifferentiableSeasonLikelihood:
             if self.model is None:
                 raise ValueError("Either a model or per-row params is required")
             params = self.model.constrained()
+        if callable(moment) and overtime_terms is None:
+            raise ValueError("a general moment needs fixed overtime term counts (expected_counts_given_opportunity)")
+        first_moment = moment is True
         c = expand_parameters(params, B)
         valid = self._valid(batch)
         # Invalid observations are scored -inf on the output only. Their pieces are computed on a benign
@@ -720,7 +758,7 @@ class DifferentiableSeasonLikelihood:
             c_sub = {k: v[idx] for k, v in c.items()}
             maximum = sub.games.to(DTYPE) * self.regulation() + self.overtime_minutes * o_row.to(DTYPE)
             component = self._component(sub, maximum, c_sub, production=production, moment=moment)
-            if moment:
+            if first_moment:
                 component = component + torch.log(maximum)
             updated = torch.logaddexp(log_total[idx], _finite_log(poisson_logpmf(o_row.to(DTYPE), mean[idx])) + component)
             log_total = log_total.index_put((idx,), updated)
@@ -739,7 +777,7 @@ class DifferentiableSeasonLikelihood:
             c_sub = {k: v[idx] for k, v in c.items()}
             maximum = sub.games.to(DTYPE) * self.regulation() + self.overtime_minutes * o
             component = self._component(sub, maximum, c_sub, production=production, moment=moment)
-            if moment:
+            if first_moment:
                 component = component + torch.log(maximum)      # E[m*] = maximum × E[u], summed over overtime
             updated = torch.logaddexp(log_total[idx], _finite_log(poisson_logpmf(float(o), mean[idx])) + component)
             log_total = log_total.index_put((idx,), updated)
@@ -754,7 +792,7 @@ class DifferentiableSeasonLikelihood:
                 mus = mean[cidx].tolist()
                 sub_tails = torch.tensor([poisson_log_tail_upper_bound(o, mu) for mu in mus], dtype=DTYPE)   # log Pr(O > o)
                 omitted = sub_tails
-                if moment:
+                if first_moment:
                     # D-095: a moment term is Pois(o') × maximum(o') × E[u | ...] with maximum(o') = L g + t o' > 1, so the
                     # probability tail does not bound the omitted numerator. With E[u | ...] <= 1 and o' Pois(o'; mu) =
                     # mu Pois(o' - 1; mu): omitted <= L g Pr(O > o) + t mu Pr(O >= o).

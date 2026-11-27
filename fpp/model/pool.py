@@ -82,6 +82,13 @@ class PoolSampler:
             admissible &= ~np.asarray(excluded_rows, dtype=bool)
         self.admissible = admissible
         eligible_target = admissible & minutes_ok & counts_ok & regulation_ok
+        # Review 2026-11-27: the target is scored as one game played, so it must be an appearance, and its counts must be
+        # the provider's valid line; the transformed fields cannot tell (a listed non-appearance has zero minutes and
+        # counts, and log1p clips a negative count to zero). The assembler's own flags decide where the tables carry them.
+        if store.appeared is not None:
+            eligible_target &= store.appeared
+        if store.counts_valid is not None:
+            eligible_target &= store.counts_valid
         # A target needs a nonempty admissible prefix: at least ``min_prefix`` earlier non-NCAA games of the player.
         order = np.zeros(len(store.date), dtype=np.int64)
         for pid, (s, e) in store.index.items():

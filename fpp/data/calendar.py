@@ -43,6 +43,19 @@ def training_cutoff(season: int) -> date:
     return forecast_cutoff(season) - timedelta(days=1)
 
 
+NOMINAL_OPENING = (11, 10)
+
+
+def nominal_opening(season: int) -> date:
+    """A fixed reference opening date for an end-year season label: 10 November of the opening year (review 2026-11-27,
+    finding 5). The realized opener (a team's first game in the box scores, 6-25 November in the seasons covered) is
+    known only after the fact, so a postponement announced after the 1 October cutoff could move every distance to the
+    target the encoder computes; this date is known at every forecast cutoff and moves with nothing that happens later.
+    It is a reference point for the encoder's clocks only, never a period boundary: the realized period stays the unit's
+    likelihood condition."""
+    return date(season - 1, *NOMINAL_OPENING)
+
+
 def assumed_release(value: date | str, lag_days: int = 1) -> date:
     """A1 assumption, not an observed publication timestamp."""
     if not isinstance(lag_days, int) or lag_days < 0:

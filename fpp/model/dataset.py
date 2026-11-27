@@ -39,6 +39,36 @@ def _days(ts) -> float:
     return float((np.datetime64(pd.Timestamp(ts), "D") - np.datetime64("1970-01-01", "D")) / F.DAY)
 
 
+# Fitted preprocessing (review 2026-11-27). Every run before that date was built under the legacy rules, which
+# ``FoldDataset.build`` keeps as its default so that saved runs and the scripts that rebuild them reproduce exactly. New
+# fits (``run_arm``) pass ``FOLD_SAFE_PREPROCESSING`` and record it; reports rebuild with the recorded rules.
+#
+# * vocabulary: category codes fitted on every game row of the table (legacy), or on the fold's fitting rows (finding 6);
+# * constant_fields: the EPS denominator (legacy), or a unit scale for constant fields and a training-observed mask
+#   (additional finding, foreign-table and constant features);
+# * stopping_outcomes: the normalization statistics include the early-stopping players' rows released after their own
+#   validation cutoff — their stopping outcomes (legacy) — or exclude them (finding 4);
+# * strict_static_pathway: the strict control reads the recruiting status as assembled, from every pre-cutoff game
+#   (legacy), or recomputes its international pathway from the games the strict control admits (finding 2).
+LEGACY_PREPROCESSING = {"vocabulary": "all_rows", "constant_fields": "eps_denominator", "stopping_outcomes": "included",
+                        "strict_static_pathway": "assembled"}
+FOLD_SAFE_PREPROCESSING = {"vocabulary": "fitting_rows", "constant_fields": "unit_scale_observed_mask", "stopping_outcomes": "excluded",
+                           "strict_static_pathway": "admissible_history"}
+_PREPROCESSING_CHOICES = {k: {LEGACY_PREPROCESSING[k], FOLD_SAFE_PREPROCESSING[k]} for k in LEGACY_PREPROCESSING}
+
+
+def resolve_preprocessing(preprocessing: dict | None) -> dict:
+    """The full rule set: None (every run before 2026-11-27) is the legacy set; a partial dict fills the rest from it."""
+    rules = dict(LEGACY_PREPROCESSING, **(preprocessing or {}))
+    unknown = set(rules) - set(LEGACY_PREPROCESSING)
+    if unknown:
+        raise ValueError(f"Unknown preprocessing rules {sorted(unknown)}")
+    for k, v in rules.items():
+        if v not in _PREPROCESSING_CHOICES[k]:
+            raise ValueError(f"preprocessing[{k!r}] must be one of {sorted(_PREPROCESSING_CHOICES[k])}, got {v!r}")
+    return rules
+
+
 @dataclass
 class FoldDataset:
     fold: Fold
@@ -67,15 +97,24 @@ class FoldDataset:
               exclude_assumed_zeros: bool = False, k_values=(1, 2, 3), max_years: float | None = 4,
               exclude_post_first_season: bool = False, label_scope: str = "all",
               weighting: str = "player_balanced", first_year_share: float | None = None,
-              normalizer_exclusion: bool = True, backward_reader: str = "latest") -> "FoldDataset":
+              normalizer_exclusion: bool = True, backward_reader: str = "latest",
+              preprocessing: dict | None = None, stop_players=None) -> "FoldDataset":
         """``normalizer_exclusion`` (D-072/D-078): whether the strict control's normalization statistics exclude the
         same rows as its inputs. True for every run trained after 2026-09-30 21:28; a rebuild of an earlier strict
         control must pass False to reproduce the statistics it was trained with (``report.normalizer_exclusion``).
         ``backward_reader`` (D-109) is the channel reader of reconstruction windows; forward and prior-NCAA channels
-        always use the registered "latest" reader."""
+        always use the registered "latest" reader.
+
+        ``preprocessing`` (review 2026-11-27): the fitted-preprocessing rules, ``LEGACY_PREPROCESSING`` when None (every
+        saved run) or ``FOLD_SAFE_PREPROCESSING`` (new fits). Under ``stopping_outcomes="excluded"`` ``stop_players`` is
+        required: the early-stopping players, as a set or as a function of the training units; their rows released after
+        the validation season's forecast cutoff leave every fitted statistic, so perturbing a stopping outcome leaves the
+        preprocessing unchanged. Under ``vocabulary="fitting_rows"`` the returned dataset holds a store whose category
+        codes were refitted on the same fitting rows (use ``ds.store`` from then on)."""
         validate_weighting(weighting, first_year_share)
         if backward_reader not in F.READERS:
             raise ValueError(f"backward_reader must be one of {F.READERS}")
+        prep = resolve_preprocessing(preprocessing)
         m = fold_membership(tables, fold, test_cohort_players=test_cohort_players, index=index,
                             k_values=k_values, max_years=max_years, label_scope=label_scope)
         train, evaluate, windows = m["train_units"], m["evaluation_units"], m["windows"]
@@ -84,24 +123,41 @@ class FoldDataset:
             # (no season line, consistent team minutes) are dropped from training; scoring keeps every unit.
             train = train[train["evidence"] != cls.ASSUMED_ZERO]
             windows = windows[windows["unit_id"].isin(set(train["unit_id"]))] if len(windows) else windows
+        stops = None
+        if prep["stopping_outcomes"] == "excluded":
+            if stop_players is None:
+                raise ValueError("preprocessing that excludes stopping outcomes needs the stopping players")
+            stops = np.array(sorted(int(p) for p in (stop_players(train) if callable(stop_players) else stop_players)), dtype=np.int64)
         excluded = post_first_season_mask(store, tables["units"]) if exclude_post_first_season else None
         if excluded is not None and len(windows):
             windows = windows.iloc[0:0]          # every reconstruction window lies after the first season by construction
         if exclude_post_first_season:
             # Static summaries of games (schema v9 blocks) must obey the same exclusion as the game rows (D-065).
             train, evaluate = mask_post_first_season_statics(train), mask_post_first_season_statics(evaluate)
+            if prep["strict_static_pathway"] == "admissible_history":
+                # Finding 2: the recruiting status's international pathway from the games the strict control admits.
+                train = strict_pathway_statics(train, tables["games"], tables["units"])
+                evaluate = strict_pathway_statics(evaluate, tables["games"], tables["units"])
         cutoff = _days(fold.training_cutoff)
         # Normalizer on training games only: released by the training cutoff, players not held out.
         allowed = (store.release <= cutoff) & ~np.isin(store.player_id, np.fromiter(m["heldout_players"], dtype=np.int64))
         allowed &= store.eligible()       # D-095: the store's row policy (all rows for stores built without one)
         if excluded is not None and normalizer_exclusion:
             allowed &= ~excluded          # D-072: the strict control's normalization statistics exclude the same rows as its inputs
+        stop_cutoff = _days(Fold(fold.season - 1, "selection").forecast_cutoff)
+        if stops is not None and len(stops):
+            # Finding 4: nothing dated after the stopping players' validation cutoff (their stopping-season games above all)
+            # enters a fitted statistic; their earlier rows remain, as they do in their earlier forward examples.
+            allowed &= ~(np.isin(store.player_id, stops) & (store.release > stop_cutoff))
+        if prep["vocabulary"] == "fitting_rows":
+            store = store.restrict_vocab(np.flatnonzero(allowed))       # finding 6: categories of the fitting rows only
         rows = np.flatnonzero(allowed)
         rng = np.random.default_rng(seed)
         if len(rows) > normalizer_rows:
             rows = np.sort(rng.choice(rows, normalizer_rows, replace=False))
+        robust = prep["constant_fields"] == "unit_scale_observed_mask"
         vocab = F.static_vocab(train, store.schema)                                  # the store's feature schema (D-065)
-        normalizer = F.Normalizer.fit(store, rows, cutoff, F.static_continuous(train, store.schema))
+        normalizer = F.Normalizer.fit(store, rows, cutoff, F.static_continuous(train, store.schema), robust=robust)
         # D-139: season summaries obey the same rules as game rows — released by the training cutoff for normalization, held-out
         # players excluded, and in the strict control every summary after the end of the player's first NCAA season removed.
         sstore = snorm = s_excl = None
@@ -113,7 +169,9 @@ class FoldDataset:
             ok = (sstore.release <= cutoff) & ~np.isin(sstore.player_id, np.fromiter(m["heldout_players"], dtype=np.int64))
             if s_excl is not None:
                 ok &= ~s_excl
-            snorm = F.SummaryNormalizer.fit(sstore, np.flatnonzero(ok))
+            if stops is not None and len(stops):
+                ok &= ~(np.isin(sstore.player_id, stops) & (sstore.release > stop_cutoff))
+            snorm = F.SummaryNormalizer.fit(sstore, np.flatnonzero(ok), robust=robust)
         return cls(fold, store, normalizer, vocab, train.reset_index(drop=True), evaluate.reset_index(drop=True),
                    windows, m["heldout_players"], excluded, weighting, None if first_year_share is None else float(first_year_share),
                    backward_reader=backward_reader, summaries=sstore, summary_normalizer=snorm, summary_excluded=s_excl)
@@ -213,6 +271,13 @@ class FoldDataset:
                     e.targets["future"], e.targets["future_known"] = float(v), True
         return forward + recon
 
+    def visible_history_counts(self) -> np.ndarray:
+        """Per evaluation unit, the international/national/event game rows the model actually receives at the fold's
+        forecast cutoff (after the row policy and any strict-control exclusion, before the MAX_GAMES cap). The cohort
+        flags of the tables count every pre-cutoff game, including rows the D-095 row policy removes (review 2026-11-27)."""
+        cutoff = _days(self.fold.forecast_cutoff)
+        return np.array([len(self._channels(u, cutoff)[0]) for u in self.eval_units.itertuples(index=False)], dtype=np.int64)
+
     def evaluation_examples(self) -> list[F.Example]:
         units = self.eval_units
         z, mask, cats = self._unit_static(units)
@@ -234,8 +299,14 @@ def future_targets(tables: dict, fold: Fold, units: pd.DataFrame, heldout_player
     assists per 40 minutes over his international club games after his last NCAA season that were released by the
     fold's training cutoff (at least ``min_games``), standardized over the training units that have one. Held-out players
     (the stopping season's, the evaluation cohort's, the test cohort's) get no target, so nothing dated after their
-    cutoffs shapes the representation that scores them (D-033). Indexed by unit_id; absent = unknown."""
-    last_end = pd.to_datetime(tables["units"].groupby("player_id")["period_end"].max())
+    cutoffs shapes the representation that scores them (D-033). Indexed by unit_id; absent = unknown.
+
+    The player's last NCAA season is the last one released by the fold's training cutoff (review 2026-11-27): a later
+    NCAA return in newer tables must not remove his earlier professional target or move the others' standardization."""
+    u = tables["units"]
+    if "release_date" in u:
+        u = u[pd.to_datetime(u["release_date"]) <= fold.training_cutoff]
+    last_end = pd.to_datetime(u.groupby("player_id")["period_end"].max())
     g = tables["games"]
     g = g[(g["source"] == "intl") & g["player_id"].isin(units["player_id"]) & ~g["player_id"].isin(set(int(p) for p in heldout_players))]
     if row_guard and "season_guard" in g:      # D-095: the same row policy as the game store
@@ -365,6 +436,14 @@ def post_first_season_mask(store: F.GameStore, units: pd.DataFrame) -> np.ndarra
     Excluding the marked rows from every input channel, from the pool and from reconstruction makes the
     control genuinely free of post-freshman logs; freshman evaluation inputs end at the preseason cutoff and
     are unaffected."""
+    end_days = {int(p): _days(d) for p, d in first_season_end(units).items() if pd.notna(d)}
+    row_end = np.array([end_days.get(int(p), np.nan) for p in store.player_id], dtype=float)
+    with np.errstate(invalid="ignore"):
+        return (~store.is_ncaa) & (store.date > row_end)
+
+
+def first_season_end(units: pd.DataFrame) -> pd.Series:
+    """The end of each player's first NCAA season (Timestamp per player_id): the strict control's boundary."""
     earliest = units.sort_values(["player_id", "period_start"]).drop_duplicates("player_id").set_index("player_id")
     first = pd.to_datetime(earliest["period_end"])
     if "first_season" in earliest and "season" in earliest:
@@ -376,25 +455,49 @@ def post_first_season_mask(store: F.GameStore, units: pd.DataFrame) -> np.ndarra
         if before.any():
             approx = pd.to_datetime(fs[before].astype("int64").astype(str) + "-04-30")
             first = first.where(~before, approx.reindex(first.index))
-    end_days = {int(p): _days(d) for p, d in first.items() if pd.notna(d)}
-    row_end = np.array([end_days.get(int(p), np.nan) for p in store.player_id], dtype=float)
-    with np.errstate(invalid="ignore"):
-        return (~store.is_ncaa) & (store.date > row_end)
+    return first
+
+
+PATHWAY_COLUMNS = ("recruit_status", "n_intl_games", "n_national_nonusa_games", "recruit_national_rank",
+                   "recruit_composite_score", "recruit_star_rating", "nationality", "ncaa_seasons_completed")
+
+
+def strict_pathway_statics(units: pd.DataFrame, games: pd.DataFrame, all_units: pd.DataFrame) -> pd.DataFrame:
+    """Finding 2 (review 2026-11-27): the strict control removes every international/national game after the end of the
+    player's first NCAA season, but the assembled recruiting status of a later-year unit reads the international pathway
+    from every game released by that unit's cutoff — one summer national-team game after the freshman season turned an
+    unrated sophomore's ``unranked_domestic`` into ``not_rankable_international``. Here the pathway of each later-year
+    unit is recounted from the admissible history only (club games and non-USA national-team games dated no later than
+    the end of the first NCAA season and released by the unit's cutoff — the strict control's boundary,
+    ``post_first_season_mask``) and the status recomputed with the assembler's rule. First-season units, and later-year
+    units without such a game, keep the status they have. Tables without the needed columns are returned unchanged."""
+    if not len(units) or any(c not in units for c in PATHWAY_COLUMNS):
+        return units
+    later = ~first_year_flags(units)
+    if not later.any():
+        return units
+    from ..data.assemble import recruit_status
+    u = units.copy()
+    players = set(u.loc[later, "player_id"].astype("int64"))
+    g = games.loc[games["player_id"].isin(players) & games["source"].isin(("intl", "national")),
+                  ["player_id", "source", "date", "release_date", "team_is_usa"]]
+    path = (g["source"] == "intl") | ((g["source"] == "national") & ~g["team_is_usa"].astype("boolean").fillna(False).astype(bool))
+    g = g[path.to_numpy(dtype=bool)]
+    end = first_season_end(all_units)
+    g = g[pd.to_datetime(g["date"]).to_numpy() <= g["player_id"].map(end).to_numpy(dtype="datetime64[ns]")]
+    cand = u.loc[later, ["unit_id", "player_id", "forecast_cutoff"]].merge(g[["player_id", "release_date"]], on="player_id", how="inner")
+    cand = cand[pd.to_datetime(cand["release_date"]) <= pd.to_datetime(cand["forecast_cutoff"])]
+    admissible = u["unit_id"].isin(set(cand["unit_id"])).to_numpy()
+    status = recruit_status(u, games_pathway=pd.Series(admissible, index=u.index))
+    u.loc[later, "recruit_status"] = status[later]
+    return u
 
 
 def post_first_season_summary_mask(summaries: F.SummaryStore, units: pd.DataFrame) -> np.ndarray:
     """D-139, the D-041 strict control for summary records: international season records whose period ends after the END
     of the player's first NCAA season (the same boundary as ``post_first_season_mask``; a straddling season is removed
     whole, since a summary cannot be split). College records are untouched: they precede the first D-I season."""
-    earliest = units.sort_values(["player_id", "period_start"]).drop_duplicates("player_id").set_index("player_id")
-    first = pd.to_datetime(earliest["period_end"])
-    if "first_season" in earliest and "season" in earliest:
-        fs = pd.to_numeric(earliest["first_season"], errors="coerce")
-        before = (fs < pd.to_numeric(earliest["season"], errors="coerce")).fillna(False)
-        if before.any():
-            approx = pd.to_datetime(fs[before].astype("int64").astype(str) + "-04-30")
-            first = first.where(~before, approx.reindex(first.index))
-    end_days = {int(p): _days(d) for p, d in first.items() if pd.notna(d)}
+    end_days = {int(p): _days(d) for p, d in first_season_end(units).items() if pd.notna(d)}
     row_end = np.array([end_days.get(int(p), np.nan) for p in summaries.player_id], dtype=float)
     with np.errstate(invalid="ignore"):
         return (~summaries.is_ncaa) & (summaries.end_days > row_end)

@@ -211,6 +211,9 @@ class Translator(nn.Module):
     def forward(self, h_intl, h_ncaa, batch) -> torch.Tensor:
         channels = torch.cat([h_intl, h_ncaa], dim=-1)
         if self.film is not None:
+            if "direction" not in batch:                                # pool batches carry no direction (review 2026-11-27)
+                raise ValueError("direction FiLM needs each example's direction; pretraining-pool batches have none "
+                                 "(direction_film cannot be combined with the pool arms B, C, C_shuf)")
             idx = (batch["direction"] > 0).long()                       # +1 reconstruction, -1 forward (features.collate)
             gamma, beta = self.film(idx).chunk(2, dim=-1)
             channels = channels * (1.0 + gamma) + beta

@@ -156,13 +156,26 @@ def _bb_grid(n: torch.Tensor, alpha: torch.Tensor, beta: torch.Tensor) -> torch.
     return beta_binomial_logpmf(ks, n.to(DTYPE)[:, None].expand(-1, K), alpha[:, None], beta[:, None])
 
 
+def shapes_at_attempts(params: dict, h: int, attempts: torch.Tensor, rows=None) -> tuple[torch.Tensor, torch.Tensor]:
+    """Beta-binomial shapes of shot type h at the given attempts, as the season likelihood uses them: the heads' shapes,
+    moved by the volume-aware law when the parameters carry it (D-130; review 2026-11-27, which found these helpers using
+    the base shapes for both the removed makes term and the teacher cross-entropy). ``rows`` selects parameter rows."""
+    pick = (lambda v: v) if rows is None else (lambda v: v[rows])                      # noqa: E731
+    al, be = pick(params["makes_alpha"])[:, h].to(DTYPE), pick(params["makes_beta"])[:, h].to(DTYPE)
+    if "makes_gamma" in params:
+        from ..model.torch_likelihood import volume_makes
+        al, be = volume_makes(al, be, attempts.to(DTYPE), pick(params["makes_gamma"])[:, h].to(DTYPE),
+                              pick(params["makes_center"])[:, h].to(DTYPE))
+    return al, be
+
+
 def makes_logprob_by_shot(params: dict, counts: torch.Tensor) -> torch.Tensor:
     """[B, 3] log BB(K_h | A_h; α_h, β_h) per row and shot type (2P, 3P, FT in ``MAKE_ATTEMPTS`` order): the makes factor of
-    the season likelihood, exact, before the sum over shot types."""
+    the season likelihood, exact, before the sum over shot types (at the attempt-conditioned shapes under the volume law)."""
     cols = []
     for h, (make, attempt) in enumerate(SHOTS):
         k, a = counts[:, CI[make]].to(DTYPE), counts[:, CI[attempt]].to(DTYPE)
-        cols.append(beta_binomial_logpmf(k, a, params["makes_alpha"][:, h].to(DTYPE), params["makes_beta"][:, h].to(DTYPE)))
+        cols.append(beta_binomial_logpmf(k, a, *shapes_at_attempts(params, h, a)))
     return torch.stack(cols, dim=1)
 
 
@@ -180,10 +193,11 @@ def shooting_cross_entropy(params: dict, counts: torch.Tensor, targets: TeacherT
         a = counts[pos_t, CI[attempt]].long()
         if int(a.max()) == 0:
             continue
-        logp = _bb_grid(a, params["makes_alpha"][pos_t, h].to(DTYPE), params["makes_beta"][pos_t, h].to(DTYPE))              # student, with gradient
+        logp = _bb_grid(a, *shapes_at_attempts(params, h, a, rows=pos_t))                                                   # student, with gradient
         with torch.no_grad():
-            logq = _bb_grid(a, torch.as_tensor(targets.arrays["makes_alpha"][rows, h], dtype=DTYPE),
-                            torch.as_tensor(targets.arrays["makes_beta"][rows, h], dtype=DTYPE))                              # teacher window
+            teacher = {k: torch.as_tensor(v[rows], dtype=DTYPE) for k, v in targets.arrays.items()
+                       if k in ("makes_alpha", "makes_beta", "makes_gamma", "makes_center")}
+            logq = _bb_grid(a, *shapes_at_attempts(teacher, h, a))                                                          # teacher window
             q = torch.exp(logq)
             q = q / q.sum(1, keepdim=True).clamp(min=1e-300)
         support = torch.isfinite(logp)
