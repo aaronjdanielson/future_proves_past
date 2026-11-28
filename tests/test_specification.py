@@ -8,8 +8,11 @@ from fpp.specification import verify_specification
 
 
 ROOT = Path(__file__).resolve().parents[1]
+RESEARCH_FILES = ["technical_paper/versions/international_ncaa_translation.tex", "IMPLEMENTATION_PLAN.md", "DECISIONS.md"]
 
 
+@unittest.skipUnless(all((ROOT / name).is_file() for name in RESEARCH_FILES),
+                     "the pinned research files are not part of a public checkout (see test_review_round4_release)")
 class SpecificationTests(unittest.TestCase):
     def test_actual_source_matches_frozen_decision(self):
         self.assertTrue(verify_specification(ROOT)["verified"])

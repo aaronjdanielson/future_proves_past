@@ -22,3 +22,9 @@ fpp = "fpp.cli:main"
 [tool.setuptools.packages.find]
 where = ["."]
 include = ["fpp*"]
+
+# Data the installed package reads (review 2026-11-27): the registered protocol (a copy of config/protocol.json, kept
+# identical by tests/test_review_round4_release.py) and the vendored PER constants.
+[tool.setuptools.package-data]
+fpp = ["protocol.json"]
+"fpp.data" = ["per_constants.parquet"]

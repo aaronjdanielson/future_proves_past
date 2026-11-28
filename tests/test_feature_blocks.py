@@ -48,10 +48,14 @@ class SchemaTests(unittest.TestCase):
         self.assertEqual(F.schema_from_config(None, units_v7).name, "v7")
         rec = F.feature_schema("v9", ("usage",)).describe()
         self.assertEqual(F.schema_from_config({"feature_schema": rec}, units_v7).blocks, ("usage",))
-        self.assertEqual(F.resolve_schema("auto", None, units_v8).name, "v8")              # pre-v11 tables: old rule
+        # Review 2026-11-27 (finding 1): "auto" is v10 for new fits — without blocks on pre-v11 tables, with the production
+        # blocks on tables that carry them; saved runs restore their recorded schema through schema_from_config.
+        old = F.resolve_schema("auto", None, units_v8)
+        self.assertEqual((old.name, old.blocks), ("v10", ()))
         units_v9 = units_v8.assign(prior_league=["intl"], dest_ret_min_share=[0.5], recruit_rank_from_on3=[0.0])
         auto = F.resolve_schema("auto", None, units_v9)
-        self.assertEqual((auto.name, auto.blocks), ("v9", F.V9_DEFAULT_BLOCKS))           # production model
+        self.assertEqual((auto.name, auto.blocks), ("v10", F.V9_DEFAULT_BLOCKS))          # the production model's inputs
+        self.assertNotIn("class", auto.static_categorical)
         with self.assertRaises(ValueError):
             F.resolve_schema("auto", ("usage",), units_v8)
 

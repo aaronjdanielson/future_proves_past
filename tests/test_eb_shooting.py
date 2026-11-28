@@ -82,7 +82,9 @@ def test_gradients_reach_the_prior_and_absent_channels_ignore_it():
     ch = F._pad_channel([_channel(shots), _channel(np.zeros((0, 6)), present=False)])
     e = torch.randn(2, ch["valid"].shape[1], pool.width)
     out = pool(e, ch)
-    out[0].sum().backward()
+    # A random projection, not a plain sum: the fusion ends in a LayerNorm whose outputs sum to its bias at initialization,
+    # so the gradient of their sum is zero up to rounding (review 2026-11-27, verification note).
+    (out[0] * torch.randn(out.shape[-1], generator=torch.Generator().manual_seed(1))).sum().backward()
     assert pool.eb_mean_logit.grad is not None and pool.eb_mean_logit.grad.abs().sum() > 0
     assert pool.eb_strength_raw.grad is not None and pool.eb_strength_raw.grad.abs().sum() > 0
     assert torch.allclose(out[1], pool.empty)                                  # an empty channel is the learned empty vector
