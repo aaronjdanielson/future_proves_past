@@ -88,7 +88,9 @@ print(f"{box['games']} games, {box['starts']} starts, {season['points']} points"
 PY
 ```
 
-[Model code](fpp/model) · [Training and scoring code](fpp/experiments) · [Replication files](replication) · [Supplementary material](#supplementary-material-for-the-conference-paper)
+[Model code](fpp/model) · [Training and scoring code](fpp/experiments) · [Replication files](replication) · [Supplementary material (PDF)](supplement/Future_Proves_Past_Supplement.pdf)
+
+The supplementary material for the conference paper is in [`supplement/Future_Proves_Past_Supplement.pdf`](supplement/Future_Proves_Past_Supplement.pdf). Its text is also reproduced below.
 
 <!-- BEGIN paper supplement (written by conference_paper/scripts/supplement_to_readme.py; do not edit by hand) -->
 ## Supplementary material for the conference paper
