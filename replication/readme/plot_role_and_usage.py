@@ -1,5 +1,5 @@
 """README figure: for every named international recruit of 2026–27, how later-career training changes his chance of 400
-minutes and his projected usage (final model, 24 November 2026 issue).
+minutes and his projected usage (final model, November 29, 2026 issue).
 
     python3 replication/readme/make_readme_numbers.py && python3 replication/readme/plot_role_and_usage.py   # -> assets/role_and_usage.png
 
@@ -24,9 +24,9 @@ import figures_gd as G      # noqa: E402
 # label positions in data coordinates (change in chance of 400 minutes, pp; change in usage, points), with a leader line to
 # the mark; set by hand for this issue's values — a player not listed is labelled beside his mark
 LABEL_AT = {"Juwan Ekanga-Ehawa": (14.0, 2.38, "center"), "Gunars Grinvalds": (4.6, 3.80, "left"), "Kaan Onat": (0.6, 4.35, "left"),
-            "Stefan Plisnic": (-3.2, 3.45, "right"), "Luigi Suigo": (4.2, 2.05, "left"), "Milos Sojic": (-6.6, 3.15, "center"),
+            "Stefan Plisnic": (-3.2, 3.45, "right"), "Luigi Suigo": (0.6, 1.62, "left"), "Milos Sojic": (-6.6, 3.15, "center"),
             "Ilia Frolov": (-16.8, 2.85, "right"), "Arturas Butajevas": (-9.0, 2.72, "right"), "Marcus Moller": (-12.2, 1.35, "right"),
-            "Nolan Adekunle": (-4.4, 1.05, "left"), "Mark Morano Mahmutovic": (-17.6, 0.30, "right"), "Martin Tonejc": (-12.8, 0.45, "left"),
+            "Nolan Adekunle": (-4.4, 1.05, "left"), "Mark Morano Mahmutovic": (-23.3, -0.45, "center"), "Martin Tonejc": (-12.8, 0.45, "left"),
             "Joaquim Boumtje-Boumtje": (-6.6, -0.50, "right"), "Vuk Lazarevic": (-2.9, -0.45, "left"), "Miikka Muurinen": (3.2, 1.15, "left"),
             "Lazar Stojkovic": (8.6, -0.30, "left"), "Nikola Kusturica": (-4.3, -1.40, "left"), "Lukas Bojovic": (-14.2, -2.40, "left")}
 
@@ -64,7 +64,7 @@ def main():
     ax.text(xl[0] + 0.5, yl[1] - 0.3, f"plays less, bigger role when on the floor: {both}", color=G.GOLD, fontsize=7.6, fontweight="bold", va="top")
     fig.text(0.03, 1 - 0.30 / H, f"Later careers raise projected usage for {usage_up} of {n}", color=G.BONE, fontsize=14.5, fontweight="bold", va="center")
     fig.text(0.03, 1 - 0.55 / H, "Every named international freshman of 2026–27: the final model with later careers in training, minus its forward-only version", color=G.MUTED, fontsize=7.6, va="center")
-    fig.text(0.03, 1 - 0.71 / H, f"{down} of {n} become less likely to play 400 minutes; {both} of those take a larger offensive role when they do", color=G.MUTED, fontsize=7.6, va="center")
+    fig.text(0.03, 1 - 0.71 / H, f"{down} of {n} become less likely to play 400 minutes, and {both} of those take a larger offensive role when they do", color=G.MUTED, fontsize=7.6, va="center")
     g = fig.add_axes([0, 0, 1, horizon]); g.set_axis_off(); g.set_xlim(0, W); g.set_ylim(0, 0.55); g.patch.set_alpha(0)
     g.scatter([0.40], [0.27], marker="h", s=110, facecolor=G.HEAT(0.95), edgecolor=G.BONE, linewidth=0.8); g.text(0.55, 0.27, "Suigo and Muurinen, the lead example", color=G.BONE, fontsize=7.4, va="center")
     g.scatter([3.55], [0.27], marker="h", s=70, facecolor=G.HEAT(0.55), edgecolor=G.BONE, linewidth=0.6); g.text(3.70, 0.27, "the other named international freshmen", color=G.BONE, fontsize=7.4, va="center")

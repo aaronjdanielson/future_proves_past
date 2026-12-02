@@ -1,0 +1,16 @@
+% BEGIN destination (written by conference_paper/scripts/destination_tex.py; do not edit by hand)
+The forecasts also depend on the destination. We re-forecast every international entrant of 2022–23 and 2023–24 at fifteen real teams a season, chosen by rule to span prior strength and returning minutes (supplementary material). The scenarios hold each entrant fixed while varying the destination team's strength, returning minutes, pace, and conference together. The same entrants were forecast 139 more minutes at the weaker teams than at the stronger ones, and 69 more where few minutes return than where many do. Learning backward made the forecasts more sensitive to team strength ($+26$ minutes, 95\% CI $+22$ to $+31$).
+% END destination
+
+% BEGIN destination-appendix (written by conference_paper/scripts/destination_tex.py; do not edit by hand)
+For each scored season the fifteen profiles are the three real teams nearest, in standardized distance, to each of five targets: prior net rating at its 85th or 15th percentile crossed with returning minutes share at its 80th or 20th, and both medians. A scenario replaces every destination input and the conference with that team's. All 20 fitted models (five per version and season) reproduced their saved forecasts for the whole season exactly before any scenario was run. Expected minutes come from 200 simulated seasons per fit with common random numbers; Monte Carlo standard errors of the contrasts are below one minute. By season, the weaker-minus-stronger contrast is $134\ [127,142]$ with later careers and $100\ [94,105]$ without in 2022–23, and $143\ [136,150]$ with later careers and $125\ [118,132]$ without in 2023–24; the few-minus-many returning contrast is $61\ [58,65]$ with later careers and $70\ [66,74]$ without in 2022–23, and $76\ [72,80]$ with later careers and $77\ [72,81]$ without in 2023–24. The criterion fixed in advance for saying that later-career training changes a contrast was an interval for the difference that excludes zero in the two-season average together with the same sign in both seasons and in every fit; it was met for weaker profiles minus stronger.
+
+\begin{figure}[!htbp]
+\centering
+\includegraphics[width=\linewidth]{fig_destination.pdf}
+\caption{The same entrants at different destinations. Mean expected season minutes of each season's international entrants when the complete profile of a real team is supplied as the destination: three teams near each of five targets defined by prior net rating (stronger or weaker) and the share of minutes returning (many or few back). Large markers are category means and small dots single teams. Each version of the model is the equal mixture of five fits, with 200 simulated seasons per fit.}
+\label{fig:destination}
+\end{figure}
+% END destination-appendix
+
+updated Future_Proves_Past_Draft_4.tex

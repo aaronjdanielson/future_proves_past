@@ -1,0 +1,22 @@
+21 hand-typed numbers checked against the shipped data:
+  ok · Table 1, NCAA: NCAA player-seasons & 125,063 & 45,357 players, 2002--03 to 2025--26
+  ok · Table 1, international: International club and youth game lines & 4,897,100 & 61,924 players, 159 competitions
+  ok · Table 1, national: National-team game lines & 359,196 & 27,801 players, 78 competitions
+  ok · Table 1, first seasons: First NCAA seasons, all players & 42,342
+  ok · Table 1, tracked history: with tracked history & 2,798
+  ok · Table 1, entrants: international entrants & 2,580
+  ok · Table 1, walk-forward: Walk-forward, 2012--13 to 2025--26 & 2,039 / 22,276 & 14 seasons
+  ok · Table 1 caption: In 2025--26, it includes 294 of the 314 entrants
+  ok · Table 1, Figure 1 count: \quad entrants with an NCAA season & 2,573 & seven 2020--21 seasons were canceled
+  ok · §1 nationality shares: played 7.6\% of all NCAA minutes in 2011--12 and 16.8\%
+  ok · §1 Suigo: Suigo played 26 league games for KK Mega, with 17.2 points and 11.0 rebounds per 40 minutes
+  ok · §1 Muurinen: Muurinen played 107 minutes for Partizan in the Adriatic League and the EuroLeague, and 12 games for Finland's national team, scoring 20.
+  ok · §2.1 largest source: the largest source in 2025--26 was the French Espoirs league, with 28 entrants
+  ok · §2.1 ages: The middle half of the 2025--26 class was 19 to 21 years old at the forecast date, against 19 to 20 for the classes of 2015--16 to 2019--20
+  ok · §3.4 season-law coverage (D-147): raised the coverage of the 90\% intervals for season minutes from 0.88 to 0.94
+  ok · supplement season law (D-147): improved the CRPS of first-year players' season minutes by 1.9\% and of their points by 3.0\%
+  ok · supplement season-law coverage (D-147): raised the coverage of the 90\% intervals for season minutes from 0.88 to 0.94
+  ok · supplement cohorts: Of the 2,580 entrants, seven had first seasons cancelled in 2020--21, and 185 more lack reliably linked outcomes and are excluded 
+  ok · supplement earlier configuration: against 30 of the 294 with linked outcomes in the current build
+  ok · §1 league factors: with factors for 57 leagues
+  ok · §1 rule error: from 4.6 to 2.8 points per 40 minutes (Section~\ref{sec:card})

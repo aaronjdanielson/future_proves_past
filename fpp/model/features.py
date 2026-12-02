@@ -235,7 +235,8 @@ def schema_from_config(config: dict | None, units: pd.DataFrame | None = None) -
     return feature_schema("v8" if units is not None and "recruit_status" in units.columns else "v7")
 
 
-def resolve_schema(name: str = "auto", blocks=None, units: pd.DataFrame | None = None) -> FeatureSchema:
+def resolve_schema(name: str = "auto", blocks=None, units: pd.DataFrame | None = None,
+                   target_clock: str | None = None) -> FeatureSchema:
     """Resolution for NEW fits (the command line, the trainer, the teacher). Saved runs never come through here: they
     restore their recorded schema with ``schema_from_config``.
 
@@ -243,13 +244,19 @@ def resolve_schema(name: str = "auto", blocks=None, units: pd.DataFrame | None =
     after the fact (D-121) — with ``V9_DEFAULT_BLOCKS`` when the tables carry those blocks' columns and without blocks
     otherwise. Until 2026-11-27 ``auto`` selected v9 (or v8/v7 on older tables), whose static inputs include that label;
     a replication of such a run names its schema explicitly. v10 fits date their target clocks at the nominal opening
-    (finding 5); v7-v9 exist to reproduce saved runs and keep the realized-opening clock."""
+    (finding 5); v7-v9 exist to reproduce saved runs and keep the realized-opening clock.
+
+    ``target_clock`` (review 2026-11-30, ``fpp train --target-clock``): None keeps the rule above; a named clock overrides
+    it, e.g. ``realized_opening`` with v10 or ``auto`` to replicate a v10 fit made before 2026-11-27."""
+    if target_clock is not None and target_clock not in TARGET_CLOCKS:
+        raise ValueError(f"Unknown target clock {target_clock!r}; known: {TARGET_CLOCKS}")
     if name == "auto":
         if blocks:
             raise ValueError("Feature blocks need --feature-schema v9 or v10")
         carried = units is not None and all(c in units.columns for c in AUTO_BLOCK_COLUMNS)
-        return feature_schema("v10", V9_DEFAULT_BLOCKS if carried else (), target_clock=NOMINAL_OPENING)
-    return feature_schema(name, blocks, target_clock=NOMINAL_OPENING if name == "v10" else REALIZED_OPENING)
+        return feature_schema("v10", V9_DEFAULT_BLOCKS if carried else (), target_clock=target_clock or NOMINAL_OPENING)
+    default = NOMINAL_OPENING if name == "v10" else REALIZED_OPENING
+    return feature_schema(name, blocks, target_clock=target_clock or default)
 
 
 def target_date_days(unit, schema: FeatureSchema | None = None) -> float:

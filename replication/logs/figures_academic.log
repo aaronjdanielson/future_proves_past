@@ -1,0 +1,29 @@
+Matplotlib is building the font cache; this may take a moment.
+Figure 4: {'seasons': 14, 'pos': 13, 'clear': 8, 'fe': (382, 2290), 'gains': [0.48, 0.37, 0.1, 0.38, 0.25, 0.4, 0.25, 0.04, -0.06, 0.14, 0.36, 0.42, 0.55, 0.49]}
+Figure 5: led 25 of 25 players 2039
+   Games played                     skill 0.20  lead +0.08  removed +1.8%  clear
+   Minutes                          skill 0.20  lead +0.03  removed +2.1%  clear
+   Points                           skill 0.23  lead +0.03  removed +2.8%  clear
+   Rebounds                         skill 0.25  lead +0.04  removed +2.6%  clear
+   Assists                          skill 0.25  lead +0.03  removed +1.2%  
+   Steals + blocks                  skill 0.22  lead +0.05  removed +2.8%  clear
+   Turnovers                        skill 0.19  lead +0.04  removed +1.6%  
+   Three-point attempts             skill 0.25  lead +0.07  removed +2.0%  clear
+   Three-pointers made              skill 0.23  lead +0.06  removed +2.2%  clear
+   Two-point attempts               skill 0.24  lead +0.04  removed +2.3%  clear
+   Two-pointers made                skill 0.24  lead +0.04  removed +2.3%  clear
+   Free-throw attempts              skill 0.23  lead +0.04  removed +2.5%  clear
+   Free throws made                 skill 0.23  lead +0.04  removed +2.3%  clear
+   Points per 40                    skill 0.16  lead +0.05  removed +4.1%  clear
+   Rebounds per 40                  skill 0.42  lead +0.05  removed +1.8%  
+   Assists per 40                   skill 0.33  lead +0.07  removed +2.5%  clear
+   Steals + blocks per 40           skill 0.22  lead +0.12  removed +3.8%  clear
+   Turnovers per 40                 skill 0.12  lead +0.08  removed +3.1%  clear
+   Field-goal attempts per 40       skill 0.16  lead +0.07  removed +4.0%  clear
+   Share of attempts from three     skill 0.43  lead +0.18  removed +1.9%  
+   Three-point attempts per 40      skill 0.38  lead +0.18  removed +2.9%  clear
+   Free-throw attempts per 40       skill 0.17  lead +0.07  removed +1.7%  
+   Two-point %                      skill 0.17  lead +0.02  removed +0.8%  
+   Three-point %                    skill 0.02  lead +0.01  removed +1.6%  
+   Free-throw %                     skill 0.13  lead +0.04  removed +2.6%  clear
+Figure 6: 19 of 28 {('International entrants', 'Minutes'): (10, 14), ('International entrants', 'Points'): (9, 14)}

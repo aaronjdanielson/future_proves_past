@@ -196,13 +196,15 @@ class _SummaryStores:
 
 class InternationalSummaryDateTests(unittest.TestCase):
     def test_totals_are_dated_by_their_competition_season(self):
+        # Review 2026-11-30: the later of the tracked end and the conventional 30 June end; an undated total is kept with the
+        # conventional end (tests/test_review_round5.py covers the rule in full).
         periods = pd.DataFrame({"source": ["intl"], "competition_id": [11], "season": [2025],
                                 "start": pd.to_datetime(["2024-03-01"]), "end": pd.to_datetime(["2024-11-10"])})
         out = season_summaries_table(_SummaryStores(), pd.DataFrame({"source": [], "player_id": [], "season": []}), None, periods)
-        self.assertEqual(list(out["competition_id"]), [11])                                      # league 12 has no dated season
-        self.assertEqual(out["release_date"].iloc[0], pd.Timestamp("2024-11-11"))                # not 1 July
+        self.assertEqual(sorted(out["competition_id"]), [11, 12])                                # league 12 has no dated season: kept
+        self.assertEqual(list(out["release_date"]), [pd.Timestamp("2025-07-01")] * 2)           # tracked end earlier: 1 July
         none = season_summaries_table(_SummaryStores(), pd.DataFrame({"source": [], "player_id": [], "season": []}), None, None)
-        self.assertEqual(len(none), 0)                                                           # no dated source: nothing shown
+        self.assertEqual(list(none["release_date"]), [pd.Timestamp("2025-07-01")] * 2)          # no dated source: conventional end
 
 
 class FutureTargetTests(unittest.TestCase):

@@ -1,0 +1,6 @@
+wrote test_results.tex test_results_season.tex test_benchmarks.tex test_results_appendix.tex
+{'International entrants': (0.493, 0.294, 0.691, 294), 'With tracked history (includes the entrants)': (0.504, 0.306, 0.702, 313), 'Without tracked history': (-0.019, -0.052, 0.014, 1435), 'All first-year players': (0.074, 0.029, 0.12, 1748)}
+true vs shuffled (294, 0.324, 0.184, 0.464) shuffled vs forward-only (294, 0.169, -0.006, 0.343)
+club (237, 0.564, 0.332, 0.796) national only (57, 0.197, -0.134, 0.527) contrast (0.367, -0.037, 0.771)
+rates better 11/12 clear ['par', 'tov40', 'pts40', 'fga40', 'af_40'] worse []; totals better 5/13 clear [] worse []
+best by CRPS (minutes, points): {'International entrants': ('Forward-only', 'Forward-only')}

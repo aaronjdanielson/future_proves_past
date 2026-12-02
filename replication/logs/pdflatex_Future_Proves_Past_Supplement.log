@@ -1,0 +1,226 @@
+This is pdfTeX, Version 3.141592653-2.6-1.40.25 (TeX Live 2023) (preloaded format=pdflatex)
+ restricted \write18 enabled.
+entering extended mode
+(./Future_Proves_Past_Supplement.tex
+LaTeX2e <2022-11-01> patch level 1
+L3 programming layer <2023-02-22>
+(/usr/local/texlive/2023/texmf-dist/tex/latex/base/article.cls
+Document Class: article 2022/07/02 v1.4n Standard LaTeX document class
+(/usr/local/texlive/2023/texmf-dist/tex/latex/base/size11.clo))
+(/usr/local/texlive/2023/texmf-dist/tex/latex/geometry/geometry.sty
+(/usr/local/texlive/2023/texmf-dist/tex/latex/graphics/keyval.sty)
+(/usr/local/texlive/2023/texmf-dist/tex/generic/iftex/ifvtex.sty
+(/usr/local/texlive/2023/texmf-dist/tex/generic/iftex/iftex.sty)))
+(/usr/local/texlive/2023/texmf-dist/tex/latex/base/fontenc.sty)
+(/usr/local/texlive/2023/texmf-dist/tex/latex/base/inputenc.sty)
+(/usr/local/texlive/2023/texmf-dist/tex/latex/lm/lmodern.sty)
+(/usr/local/texlive/2023/texmf-dist/tex/latex/microtype/microtype.sty
+(/usr/local/texlive/2023/texmf-dist/tex/latex/etoolbox/etoolbox.sty)
+(/usr/local/texlive/2023/texmf-dist/tex/latex/microtype/microtype-pdftex.def)
+(/usr/local/texlive/2023/texmf-dist/tex/latex/microtype/microtype.cfg))
+(/usr/local/texlive/2023/texmf-dist/tex/latex/amsmath/amsmath.sty
+For additional information on amsmath, use the `?' option.
+(/usr/local/texlive/2023/texmf-dist/tex/latex/amsmath/amstext.sty
+(/usr/local/texlive/2023/texmf-dist/tex/latex/amsmath/amsgen.sty))
+(/usr/local/texlive/2023/texmf-dist/tex/latex/amsmath/amsbsy.sty)
+(/usr/local/texlive/2023/texmf-dist/tex/latex/amsmath/amsopn.sty))
+(/usr/local/texlive/2023/texmf-dist/tex/latex/amsfonts/amssymb.sty
+(/usr/local/texlive/2023/texmf-dist/tex/latex/amsfonts/amsfonts.sty))
+(/usr/local/texlive/2023/texmf-dist/tex/latex/tools/bm.sty)
+(/usr/local/texlive/2023/texmf-dist/tex/latex/amscls/amsthm.sty)
+(/usr/local/texlive/2023/texmf-dist/tex/latex/xcolor/xcolor.sty
+(/usr/local/texlive/2023/texmf-dist/tex/latex/graphics-cfg/color.cfg)
+(/usr/local/texlive/2023/texmf-dist/tex/latex/graphics-def/pdftex.def)
+(/usr/local/texlive/2023/texmf-dist/tex/latex/graphics/mathcolor.ltx))
+(/usr/local/texlive/2023/texmf-dist/tex/latex/fancyhdr/fancyhdr.sty)
+(/usr/local/texlive/2023/texmf-dist/tex/latex/needspace/needspace.sty)
+(/usr/local/texlive/2023/texmf-dist/tex/latex/booktabs/booktabs.sty)
+(/usr/local/texlive/2023/texmf-dist/tex/latex/tools/tabularx.sty
+(/usr/local/texlive/2023/texmf-dist/tex/latex/tools/array.sty))
+(/usr/local/texlive/2023/texmf-dist/tex/latex/graphics/graphicx.sty
+(/usr/local/texlive/2023/texmf-dist/tex/latex/graphics/graphics.sty
+(/usr/local/texlive/2023/texmf-dist/tex/latex/graphics/trig.sty)
+(/usr/local/texlive/2023/texmf-dist/tex/latex/graphics-cfg/graphics.cfg)))
+(/usr/local/texlive/2023/texmf-dist/tex/latex/float/float.sty)
+(/usr/local/texlive/2023/texmf-dist/tex/latex/tools/longtable.sty)
+(/usr/local/texlive/2023/texmf-dist/tex/latex/hyperref/xr-hyper.sty)
+(/usr/local/texlive/2023/texmf-dist/tex/latex/hyperref/hyperref.sty
+(/usr/local/texlive/2023/texmf-dist/tex/generic/ltxcmds/ltxcmds.sty)
+(/usr/local/texlive/2023/texmf-dist/tex/generic/pdftexcmds/pdftexcmds.sty
+(/usr/local/texlive/2023/texmf-dist/tex/generic/infwarerr/infwarerr.sty))
+(/usr/local/texlive/2023/texmf-dist/tex/latex/kvsetkeys/kvsetkeys.sty)
+(/usr/local/texlive/2023/texmf-dist/tex/generic/kvdefinekeys/kvdefinekeys.sty)
+(/usr/local/texlive/2023/texmf-dist/tex/generic/pdfescape/pdfescape.sty)
+(/usr/local/texlive/2023/texmf-dist/tex/latex/hycolor/hycolor.sty)
+(/usr/local/texlive/2023/texmf-dist/tex/latex/letltxmacro/letltxmacro.sty)
+(/usr/local/texlive/2023/texmf-dist/tex/latex/auxhook/auxhook.sty)
+(/usr/local/texlive/2023/texmf-dist/tex/latex/hyperref/nameref.sty
+(/usr/local/texlive/2023/texmf-dist/tex/latex/refcount/refcount.sty)
+(/usr/local/texlive/2023/texmf-dist/tex/generic/gettitlestring/gettitlestring.s
+ty (/usr/local/texlive/2023/texmf-dist/tex/latex/kvoptions/kvoptions.sty)))
+(/usr/local/texlive/2023/texmf-dist/tex/latex/hyperref/pd1enc.def)
+(/usr/local/texlive/2023/texmf-dist/tex/generic/intcalc/intcalc.sty)
+(/usr/local/texlive/2023/texmf-dist/tex/generic/etexcmds/etexcmds.sty)
+(/usr/local/texlive/2023/texmf-dist/tex/latex/hyperref/puenc.def)
+(/usr/local/texlive/2023/texmf-dist/tex/latex/url/url.sty)
+(/usr/local/texlive/2023/texmf-dist/tex/generic/bitset/bitset.sty
+(/usr/local/texlive/2023/texmf-dist/tex/generic/bigintcalc/bigintcalc.sty))
+(/usr/local/texlive/2023/texmf-dist/tex/latex/base/atbegshi-ltx.sty))
+(/usr/local/texlive/2023/texmf-dist/tex/latex/hyperref/hpdftex.def
+(/usr/local/texlive/2023/texmf-dist/tex/latex/base/atveryend-ltx.sty)
+(/usr/local/texlive/2023/texmf-dist/tex/latex/rerunfilecheck/rerunfilecheck.sty
+
+(/usr/local/texlive/2023/texmf-dist/tex/generic/uniquecounter/uniquecounter.sty
+))) (/usr/local/texlive/2023/texmf-dist/tex/latex/lm/t1lmr.fd)
+(/usr/local/texlive/2023/texmf-dist/tex/latex/l3backend/l3backend-pdftex.def)
+(./Future_Proves_Past_Supplement.aux
+
+LaTeX Warning: Label `ncaa2021nil' multiply defined.
+
+
+LaTeX Warning: Label `csc2025house' multiply defined.
+
+
+LaTeX Warning: Label `glazer2026' multiply defined.
+
+
+LaTeX Warning: Label `shaikh2026' multiply defined.
+
+
+LaTeX Warning: Label `salador2011' multiply defined.
+
+
+LaTeX Warning: Label `schuckers2016' multiply defined.
+
+
+LaTeX Warning: Label `williams2021' multiply defined.
+
+
+LaTeX Warning: Label `lehman2020' multiply defined.
+
+
+LaTeX Warning: Label `patton2021' multiply defined.
+
+
+LaTeX Warning: Label `farrell2025' multiply defined.
+
+
+LaTeX Warning: Label `berger2021' multiply defined.
+
+
+LaTeX Warning: Label `massey2011' multiply defined.
+
+
+LaTeX Warning: Label `sailofsky2018' multiply defined.
+
+
+LaTeX Warning: Label `alcorn2018' multiply defined.
+
+
+LaTeX Warning: Label `heaton2023' multiply defined.
+
+
+LaTeX Warning: Label `caruana1997' multiply defined.
+
+
+LaTeX Warning: Label `lopezpaz2016' multiply defined.
+
+
+LaTeX Warning: Label `karlsson2022' multiply defined.
+
+
+LaTeX Warning: Label `osogami2017' multiply defined.
+
+
+LaTeX Warning: Label `gneiting2007' multiply defined.
+
+
+LaTeX Warning: Label `hu2008' multiply defined.
+
+
+LaTeX Warning: Label `hu2017' multiply defined.
+
+
+LaTeX Warning: Label `allman2009' multiply defined.
+
+
+LaTeX Warning: Label `davis2024' multiply defined.
+
+
+LaTeX Warning: Label `dalygrafstein2019' multiply defined.
+
+
+LaTeX Warning: Label `hinton2015' multiply defined.
+
+)
+*geometry* driver: auto-detecting
+*geometry* detected driver: pdftex
+(/usr/local/texlive/2023/texmf-dist/tex/latex/microtype/mt-cmr.cfg)
+(/usr/local/texlive/2023/texmf-dist/tex/context/base/mkii/supp-pdf.mkii
+[Loading MPS to PDF converter (version 2006.09.02).]
+) (/usr/local/texlive/2023/texmf-dist/tex/latex/epstopdf-pkg/epstopdf-base.sty
+(/usr/local/texlive/2023/texmf-dist/tex/latex/latexconfig/epstopdf-sys.cfg))
+(./Future_Proves_Past_Supplement.out) (./Future_Proves_Past_Supplement.out)
+(/usr/local/texlive/2023/texmf-dist/tex/latex/lm/ot1lmr.fd)
+(/usr/local/texlive/2023/texmf-dist/tex/latex/lm/omllmm.fd)
+(/usr/local/texlive/2023/texmf-dist/tex/latex/lm/omslmsy.fd)
+(/usr/local/texlive/2023/texmf-dist/tex/latex/lm/omxlmex.fd)
+(/usr/local/texlive/2023/texmf-dist/tex/latex/amsfonts/umsa.fd)
+(/usr/local/texlive/2023/texmf-dist/tex/latex/microtype/mt-msa.cfg)
+(/usr/local/texlive/2023/texmf-dist/tex/latex/amsfonts/umsb.fd)
+(/usr/local/texlive/2023/texmf-dist/tex/latex/microtype/mt-msb.cfg)
+(/usr/local/texlive/2023/texmf-dist/tex/latex/lm/t1lmss.fd) [1{/usr/local/texli
+ve/2023/texmf-var/fonts/map/pdftex/updmap/pdftex.map}{/usr/local/texlive/2023/t
+exmf-dist/fonts/enc/dvips/lm/lm-ec.enc}] [2{/usr/local/texlive/2023/texmf-dist/
+fonts/enc/dvips/lm/lm-rm.enc}{/usr/local/texlive/2023/texmf-dist/fonts/enc/dvip
+s/lm/lm-mathit.enc}] (./data/scorecard_supplement.tex [3{/usr/local/texlive/202
+3/texmf-dist/fonts/enc/dvips/lm/lm-mathsy.enc}])
+(./data/destination_appendix.tex [4{/usr/local/texlive/2023/texmf-dist/fonts/en
+c/dvips/lm/lm-mathex.enc}] [5]) [6 <./figures//fig_destination.pdf>] [7]
+(./data/league_rules_supplement.tex [8] [9]
+Underfull \hbox (badness 10000) in paragraph at lines 115--115
+[]|\T1/lmr/m/n/9 (+20) Estonian-Latvian Bas-
+
+Underfull \hbox (badness 10000) in paragraph at lines 122--122
+[]|\T1/lmr/m/n/9 (+20) Luxembourg To-tal
+
+Underfull \hbox (badness 5878) in paragraph at lines 126--126
+[]|\T1/lmr/m/n/9 (+20) Adriatic League Liga
+[10 <./figures//fig_rule.pdf>] [11 <./figures//fig_leagues.pdf>] [12] [13])
+(./test_results_appendix.tex) (./appendix_identification_full.tex [14] [15]
+[16] [17] [18] [19] (/usr/local/texlive/2023/texmf-dist/tex/latex/lm/ts1lmr.fd)
+ [20{/usr/local/texlive/2023/texmf-dist/fonts/enc/dvips/lm/lm-ts1.enc}])
+[21] (./test_results_table.tex) (./test_benchmarks.tex) [22 <./figures//fig_sea
+son_law.pdf>] [23] (./context_appendix.tex) (./data/figure7_supplement.tex
+[24] [25] [26] [27 <./figures//fig_walk_forward_gain_all_gd.pdf>] [28 <./figure
+s//fig_walk_forward_all_gd.pdf>]) (./data/paired_careers_figure.tex) [29]
+[30 <./figures//fig_paired_careers_v22.pdf>] [31] [32] [33]
+(./Future_Proves_Past_Supplement.aux)
+
+LaTeX Warning: There were multiply-defined labels.
+
+ )
+(see the transcript file for additional information)</usr/local/texlive/2023/te
+xmf-dist/fonts/type1/public/lm/lmbx10.pfb></usr/local/texlive/2023/texmf-dist/f
+onts/type1/public/lm/lmbx12.pfb></usr/local/texlive/2023/texmf-dist/fonts/type1
+/public/lm/lmbx8.pfb></usr/local/texlive/2023/texmf-dist/fonts/type1/public/lm/
+lmbx9.pfb></usr/local/texlive/2023/texmf-dist/fonts/type1/public/lm/lmex10.pfb>
+</usr/local/texlive/2023/texmf-dist/fonts/type1/public/lm/lmmi10.pfb></usr/loca
+l/texlive/2023/texmf-dist/fonts/type1/public/lm/lmmi6.pfb></usr/local/texlive/2
+023/texmf-dist/fonts/type1/public/lm/lmmi8.pfb></usr/local/texlive/2023/texmf-d
+ist/fonts/type1/public/lm/lmmi9.pfb></usr/local/texlive/2023/texmf-dist/fonts/t
+ype1/public/lm/lmmib10.pfb></usr/local/texlive/2023/texmf-dist/fonts/type1/publ
+ic/lm/lmr10.pfb></usr/local/texlive/2023/texmf-dist/fonts/type1/public/lm/lmr6.
+pfb></usr/local/texlive/2023/texmf-dist/fonts/type1/public/lm/lmr8.pfb></usr/lo
+cal/texlive/2023/texmf-dist/fonts/type1/public/lm/lmr9.pfb></usr/local/texlive/
+2023/texmf-dist/fonts/type1/public/lm/lmri10.pfb></usr/local/texlive/2023/texmf
+-dist/fonts/type1/public/lm/lmss10.pfb></usr/local/texlive/2023/texmf-dist/font
+s/type1/public/lm/lmss9.pfb></usr/local/texlive/2023/texmf-dist/fonts/type1/pub
+lic/lm/lmsy10.pfb></usr/local/texlive/2023/texmf-dist/fonts/type1/public/lm/lms
+y6.pfb></usr/local/texlive/2023/texmf-dist/fonts/type1/public/lm/lmsy7.pfb></us
+r/local/texlive/2023/texmf-dist/fonts/type1/public/lm/lmsy8.pfb></usr/local/tex
+live/2023/texmf-dist/fonts/type1/public/lm/lmsy9.pfb></usr/local/texlive/2023/t
+exmf-dist/fonts/type1/public/amsfonts/symbols/msam10.pfb></usr/local/texlive/20
+23/texmf-dist/fonts/type1/public/amsfonts/symbols/msbm10.pfb>
+Output written on Future_Proves_Past_Supplement.pdf (33 pages, 838897 bytes).
+Transcript written on Future_Proves_Past_Supplement.log.

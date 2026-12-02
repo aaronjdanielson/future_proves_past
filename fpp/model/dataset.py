@@ -469,8 +469,10 @@ def strict_pathway_statics(units: pd.DataFrame, games: pd.DataFrame, all_units: 
     unrated sophomore's ``unranked_domestic`` into ``not_rankable_international``. Here the pathway of each later-year
     unit is recounted from the admissible history only (club games and non-USA national-team games dated no later than
     the end of the first NCAA season and released by the unit's cutoff — the strict control's boundary,
-    ``post_first_season_mask``) and the status recomputed with the assembler's rule. First-season units, and later-year
-    units without such a game, keep the status they have. Tables without the needed columns are returned unchanged."""
+    ``post_first_season_mask``) and the status recomputed with the assembler's rule. First-season units keep the status
+    they have. Every later-year unit is recomputed: one without such a game gets no game pathway (only the nationality
+    part remains), so a ``not_rankable_international`` status that rested on post-first-season games alone becomes
+    ``unranked_domestic`` or ``class_not_covered``. Tables without the needed columns are returned unchanged."""
     if not len(units) or any(c not in units for c in PATHWAY_COLUMNS):
         return units
     later = ~first_year_flags(units)

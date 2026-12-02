@@ -425,7 +425,7 @@ def run_arm(*, tables: Path, fold_season: int, arm: str, seed: int, out: Path, e
             static_branch: bool = False, volume_law: bool = False, summary_channel: bool = False, history_dropout_scope: str = "any", batch_normalizer: str = "weight",
             eb_shooting: bool = False, cross_stop_folds: int = 2,
             teacher_caches=None, distill_alpha: float = 0.0, distill_beta: float = 0.0, backward_reader: str = "latest",
-            linked_law: bool = False, conditional_law: bool = False) -> dict:
+            linked_law: bool = False, conditional_law: bool = False, target_clock: str | None = None) -> dict:
     if history_dropout_scope not in HISTORY_DROPOUT_SCOPES:
         raise ValueError(f"history_dropout_scope must be one of {HISTORY_DROPOUT_SCOPES}")
     if batch_normalizer not in BATCH_NORMALIZERS:
@@ -486,8 +486,10 @@ def run_arm(*, tables: Path, fold_season: int, arm: str, seed: int, out: Path, e
     test_players = (frozenset() if deploy else
                     frozenset(units.loc[(units["season"] == protocol_test) & units["intl_entrant"], "player_id"]))
     dobs = F.player_dobs(tab)
-    # Feature schema (D-065): "auto" reproduces the pre-D-065 rule (v8 iff the tables carry recruit_status); v9 adds blocks.
-    fs = F.resolve_schema(feature_schema, feature_blocks, units)
+    # Feature schema (D-065; F.resolve_schema): "auto" is v10 (no provider class label) with the production blocks when the
+    # tables carry them, dated by the nominal-opening clock (review 2026-11-27, findings 1 and 5); v7-v9 replicate saved runs.
+    # ``target_clock`` (review 2026-11-30): None keeps the schema's clock; "realized_opening" restores the clock of earlier runs.
+    fs = F.resolve_schema(feature_schema, feature_blocks, units, target_clock=target_clock)
     store = F.GameStore.from_frame(tab["games"], dobs=dobs, schema=fs, row_guard=row_guard)
     n_fields, n_static = len(fs.field_names), len(fs.static_continuous)
     fold = Fold(fold_season, "deployment" if deploy else "development" if fold_season <= 2023 else "selection" if fold_season < protocol_test else "test")
@@ -497,22 +499,25 @@ def run_arm(*, tables: Path, fold_season: int, arm: str, seed: int, out: Path, e
     # Fitted preprocessing (review 2026-11-27, findings 2, 4, 6): the stopping players are fixed before any statistic is
     # fitted, and the vocabulary, normalization and strict-control statics follow FOLD_SAFE_PREPROCESSING (recorded below).
     preprocessing = dict(FOLD_SAFE_PREPROCESSING)
+    stop_rule = stop_player_rule(fold_season, cross_stop, cross_stop_folds)
     ds = FoldDataset.build(tab, fold, store, test_cohort_players=test_players, index=index, seed=seed,
                            exclude_assumed_zeros=exclude_assumed_zeros, k_values=tuple(recon_k), max_years=recon_max_years,
                            exclude_post_first_season=exclude_post_first_season_logs, label_scope=label_scope,
                            weighting=weighting, first_year_share=first_year_share, backward_reader=backward_reader,
-                           preprocessing=preprocessing, stop_players=stop_player_rule(fold_season, cross_stop, cross_stop_folds))
+                           preprocessing=preprocessing, stop_players=stop_rule)
     store = ds.store                     # its category codes were fitted on the fold's fitting rows (finding 6)
+    # Players of the stopping season are held out of the pool and of reconstruction windows (D-033): nothing
+    # dated after their validation cutoff may shape the representation that scores them. Their earlier
+    # units remain forward training examples (earlier labels, inputs before those units' own cutoffs).
+    # D-067 cross-stopping: only the stopping half is held out; the other half's validation-season units are training labels.
+    # Review 2026-11-30: the set is fixed once, from the fold's training units before any --max-train-units subsample: the
+    # same set FoldDataset.build kept out of the fitted statistics is held out and stops training below.
+    season_players = set(ds.train_units.loc[ds.train_units["season"] == fold_season - 1, "player_id"])
+    stop_players = stop_rule(ds.train_units)
     if max_train_units is not None:
         keep = ds.train_units.sample(n=min(max_train_units, len(ds.train_units)), random_state=seed)
         ds = dataclasses.replace(ds, train_units=keep.reset_index(drop=True),
                                  windows=ds.windows[ds.windows["unit_id"].isin(set(keep["unit_id"]))])
-    # Players of the stopping season are held out of the pool and of reconstruction windows (D-033): nothing
-    # dated after their validation cutoff may shape the representation that scores them. Their earlier
-    # units remain forward training examples (earlier labels, inputs before those units' own cutoffs).
-    season_players = set(ds.train_units.loc[ds.train_units["season"] == fold_season - 1, "player_id"])
-    # D-067 cross-stopping: only the stopping half is held out; the other half's validation-season units are training labels.
-    stop_players = season_players if cross_stop is None else cross_stop_parts(season_players, cross_stop_folds)[cross_stop]
     cross_stop_info = None if cross_stop is None else {
         "stopping_half": cross_stop, "folds": int(cross_stop_folds), "salt": CROSS_STOP_SALT, "validation_season_players": len(season_players),
         "stop_players": len(stop_players), "players_trained_from_validation_season": len(season_players - stop_players)}
@@ -925,7 +930,9 @@ def run_arm(*, tables: Path, fold_season: int, arm: str, seed: int, out: Path, e
                                        "training conditions on observed overtime where certified",
                    "exclude_assumed_zeros": exclude_assumed_zeros, "lambda_plus": lambda_plus, "deploy": deploy, "label_scope": label_scope,
                    "weighting": weighting, "first_year_share": first_year_share, "stop_criterion": stop_criterion,
-                   "feature_schema": {**fs.describe(), "missing_game_fields": list(store.missing_fields)},
+                   # the clock is named even when it is the realized opening (review 2026-11-30, --target-clock); describe()
+                   # already carries the nominal clock, so the record of a default fit is unchanged
+                   "feature_schema": {**fs.describe(), "target_clock": fs.target_clock, "missing_game_fields": list(store.missing_fields)},
                    "architecture": getattr(tower, "architecture", dict(ARCHITECTURE_DEFAULTS)),
                    "train_overtime_tail": train_overtime_tail, "future_weight": future_weight, "game_dropout": game_dropout, "history_dropout": history_dropout, "history_dropout_scope": history_dropout_scope, "average_last": average_last, "lr_decay": lr_decay,
                    "batch_normalizer": batch_normalizer,     # D-104: "weight" is the registered recipe; "size" is opt-in until a matched pair adopts it

@@ -2,7 +2,7 @@
 
     python3 replication/readme/make_readme_numbers.py && python3 replication/readme/plot_how_they_play.py   # -> assets/how_they_play.png
 
-Reads replication/readme/suigo_muurinen.csv (written from the 24 November 2026 issue). House style of the paper's results
+Reads replication/readme/suigo_muurinen.csv (written from the November 29, 2026 issue). House style of the paper's results
 figures (conference_paper/scripts/figures_gd.py): dusk background, a headline that states the finding, hexagon marks.
 """
 from __future__ import annotations
@@ -54,9 +54,9 @@ def main():
             a.scatter([bi], [0], marker="h", s=80, facecolor=col, edgecolor=G.BONE, linewidth=0.6, zorder=3)
             txt = f"{fmt.format(fo)} → {fmt.format(bi)}"
             fig.text(x0 + w + 0.012, y, txt, color=G.BONE if rel >= 0.08 else G.MUTED, fontsize=8.2, fontweight="bold" if rel >= 0.08 else "normal", va="center")
-    fig.text(0.03, 1 - 0.30 / H, "Whether they play barely moves. How they play does.", color=G.BONE, fontsize=14.5, fontweight="bold", va="center")
+    fig.text(0.03, 1 - 0.30 / H, "What later careers change for two recruits", color=G.BONE, fontsize=14.5, fontweight="bold", va="center")
     fig.text(0.03, 1 - 0.55 / H, "Two international freshmen of 2026–27: the final model's forecasts without and with former players' later careers in training", color=G.MUTED, fontsize=7.6, va="center")
-    fig.text(0.03, 1 - 0.71 / H, "Inputs frozen 1 October 2026 · issued 24 November 2026 · values: forward-only → bidirectional", color=G.MUTED, fontsize=7.6, va="center")
+    fig.text(0.03, 1 - 0.71 / H, "Inputs frozen October 1, 2026 · issued November 29, 2026 · values: forward-only → bidirectional", color=G.MUTED, fontsize=7.6, va="center")
     g = fig.add_axes([0, 0, 1, horizon]); g.set_axis_off(); g.set_xlim(0, W); g.set_ylim(0, 0.55); g.patch.set_alpha(0)
     g.scatter([0.40], [0.27], marker="h", s=26, facecolor="none", edgecolor=G.MUTED, linewidth=0.9); g.text(0.55, 0.27, "forward-only version", color=G.BONE, fontsize=7.4, va="center")
     g.scatter([2.35], [0.27], marker="h", s=80, facecolor=G.HEAT(0.7), edgecolor=G.BONE, linewidth=0.6); g.text(2.50, 0.27, "trained with later careers (the model)", color=G.BONE, fontsize=7.4, va="center")

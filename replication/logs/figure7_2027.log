@@ -1,0 +1,14 @@
+updated Future_Proves_Past_Draft_4.tex
+% BEGIN recruits (written by conference_paper/scripts/figure7_2027.py; do not edit by hand)
+\begin{figure}[!tb]
+\centering
+\includegraphics[width=\linewidth]{fig_recruits_v22.pdf}
+\caption{Production per 40 minutes forecast for four international recruits, in simulated seasons with at least 100 minutes on a 31-game schedule. Dots mark the median, thick bars the middle half, and lines the 90\% range. Suigo and Muurinen (2026--27) are shown at their own programs. Luki\'c and Joksimovi\'c (2027--28), who have not chosen a college, are shown at a stronger program, which pools the six teams nearest the 85th percentile of prior-season rating, three with many and three with few of the previous season's minutes returning. Hollow marks show the forward-only version. Vertical marks show each player's rate over all his 2025--26 games abroad, for club, youth, and national teams. Free-throw attempts stand in for fouls drawn, which box scores do not record. The bottom panel shows two-point percentage in simulated seasons with at least 20 two-point attempts.}
+\label{fig:recruits}
+\end{figure}
+
+We return to Suigo and Muurinen (Figure~\ref{fig:recruits}). The model translates their scoring abroad to similar college rates, but it expects two different players. It expects Suigo to rebound more than Muurinen and to attempt far fewer threes than he did abroad, 1.3 per 40 minutes against 4.1, while Muurinen keeps shooting from three. Their first weeks at Villanova and Arkansas, games the model never saw, show the same split. Through November 29, Suigo averaged 13.8 rebounds and 2.6 three-point attempts per 40 minutes and made 66\% of his two-point shots, against 8.1, 5.6, and 48\% for Muurinen, over seven games each. The model gives each about a 40\% chance of reaching 400 minutes.
+
+Recruiting starts a year or more before a player arrives, so we also forecast two prospects for 2027--28 from games played before October 1, 2026: Matija Luki\'c, born in 2009, of Casademont Zaragoza in Spain's Liga U, and Stefan Joksimovi\'c, born in 2008, who played EuroLeague and ACB games for Baskonia. Neither has chosen a college, so we forecast them at a stronger program, where the model expects Joksimovi\'c to score 15.5 points per 40 minutes and Luki\'c 11.3, with Luki\'c rebounding more and passing less than he did abroad. Without later careers the two forecasts move in opposite directions, Luki\'c's scoring up to 12.9 and Joksimovi\'c's down to 14.0.
+% END recruits
+

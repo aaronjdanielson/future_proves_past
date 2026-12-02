@@ -19,6 +19,17 @@ def _write_new(path: Path, result: dict) -> None:
         handle.write(encoded)
 
 
+PACKAGED_PROTOCOL_PATH = Path(__file__).resolve().parent / "protocol.json"     # the installed package's copy (review 2026-11-27)
+
+
+def read_protocol(project: Path) -> dict:
+    """The registered protocol: the project's config/protocol.json, else the package's copy — the fallback
+    ``experiments.train.protocol_test_season`` uses (review 2026-11-30). A public clone or an installed package has no
+    config directory."""
+    path = Path(project) / "config" / "protocol.json"
+    return json.loads((path if path.is_file() else PACKAGED_PROTOCOL_PATH).read_text())
+
+
 def spec_lag(spec: dict, project: Path) -> int:
     protocol = json.loads((project / "config" / "protocol.json").read_text())
     return int(protocol["calendar"]["assumed_provider_lag_days"])
@@ -113,6 +124,10 @@ def main(argv=None) -> int:
                             "them; v7-v9 read the after-the-fact class label and exist to replicate saved runs, so name them explicitly")
     train.add_argument("--feature-blocks", default=None,
                        help="v9 blocks, comma-separated (default: all): prior_league, usage, destination, intl_rapm, on3")
+    train.add_argument("--target-clock", choices=["nominal_opening", "realized_opening"], default=None,
+                       help="date the encoder measures distances to the target season from (review 2026-11-27, finding 5). Default: "
+                            "the schema's clock (nominal_opening for auto and v10, realized_opening for v7-v9); 'realized_opening' "
+                            "with v10 replicates the v10 fits made before 2026-11-27")
     train.add_argument("--cross-stop", type=int, default=None,
                        help="D-067: early-stop on this part (0 … folds-1) of the validation season's players (fixed split); the "
                             "other parts train. Run every part and pool the fits; the test season stays fully held out")
@@ -250,7 +265,7 @@ def main(argv=None) -> int:
         elif args.command == "fold-counts":
             from .data.folds import fold_counts, fold_layout
             from .data.tables import read_tables
-            protocol = json.loads((args.project / "config" / "protocol.json").read_text())
+            protocol = read_protocol(args.project)
             tables = read_tables(args.tables)
             folds = fold_layout(protocol, first_development=args.first_development)
             test = tables["units"]
@@ -290,7 +305,7 @@ def main(argv=None) -> int:
                               volume_law=args.shooting_law == "volume", summary_channel=args.summary_channel,
                               history_dropout_scope=args.history_dropout_scope, batch_normalizer=args.batch_normalizer,
                               backward_reader=args.backward_reader, eb_shooting=args.eb_shooting, linked_law=args.linked_season,
-                              conditional_law=args.conditional_season)
+                              conditional_law=args.conditional_season, target_clock=args.target_clock)
             result = {"saved": str(args.out), "arm": args.arm, "model": args.model, "fold": args.fold, "seed": args.seed,
                       "counts": payload["counts"], "training": {"epochs_run": payload["training"]["epochs_run"],
                                                                  "best_stop_nll": payload["training"]["best_stop_nll"],

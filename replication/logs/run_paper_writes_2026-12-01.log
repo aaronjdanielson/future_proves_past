@@ -1,0 +1,29 @@
+1. release assets
+   skipped (SKIP_ASSET_CHECK=1)
+2. generated text, tables and figures
+test_results_tex                  ok
+walk_forward_tex                  ok
+figures_academic                  ok
+figures_gd                        ok
+context_tex                       ok
+league_rules_tex                  ok
+scorecard_tex                     ok
+destination_tex                   ok
+figure7_2027                      ok
+paired_careers_fig                ok
+make_figures_context              ok
+make_figures_tasks2               ok
+make_figures_architecture         ok
+make_figures_seasonlaw            ok
+make_figures_destination          ok
+make_figures_leagues              ok
+make_figures_rule                 ok
+3. hand-typed numbers
+check_hand_typed                  ok
+4. compile
+   Future_Proves_Past_Draft_4.pdf: 24 pages, 0 undefined references, 0 overfull boxes
+   Future_Proves_Past_Supplement.pdf: 33 pages, 0 undefined references, 0 overfull boxes
+5. comparison with the submitted paper
+wrote replication/PAPER_OUTPUTS.sha256: 78 files
+   guard: 273 reads inside the repository, 0 refused outside it
+done

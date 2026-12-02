@@ -1,4 +1,4 @@
-"""README figure: how much of the model's accuracy survives in the hand rule it teaches (the paper's Equation 5.2, Table 7).
+"""README figure: how much of the model's accuracy survives in the hand rule it teaches (the paper's Equation 5.1 fitted to the model's forecasts).
 
     python3 replication/readme/make_readme_numbers.py && python3 replication/readme/plot_what_travels.py   # -> assets/what_travels.png
 
@@ -51,7 +51,7 @@ def main():
     fig.text(0.985, top + 0.20 / H, "mean error per 40: raw → rule → model", color=G.MUTED, fontsize=7.0, va="center", ha="right")
     pts = d[d.statistic == "Points per 40"].iloc[0]
     fig.text(0.03, 1 - 0.30 / H, f"A hand rule keeps {100 * pts.share_retained:.0f}% of the model's gain in scoring", color=G.BONE, fontsize=14.0, fontweight="bold", va="center")
-    fig.text(0.03, 1 - 0.55 / H, f"The rule the model teaches (paper, Equation 5.2), tested forward on {int(pts.n)} entrant seasons, 2018–19 to 2024–25",
+    fig.text(0.03, 1 - 0.55 / H, f"The rule the model teaches (the paper's Equation 5.1 fitted to its forecasts), tested forward on {int(pts.n)} entrant seasons, 2018–19 to 2024–25",
              color=G.MUTED, fontsize=7.4, va="center")
     g = fig.add_axes([0, 0, 1, horizon]); g.set_axis_off(); g.set_xlim(0, W); g.set_ylim(0, 0.55); g.patch.set_alpha(0)
     g.scatter([0.40], [0.27], marker="h", s=90, facecolor=G.HEAT(0.75), edgecolor=G.BONE, linewidth=0.6); g.text(0.55, 0.27, "the hand rule taught by the model", color=G.BONE, fontsize=7.4, va="center")

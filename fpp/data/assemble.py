@@ -1014,13 +1014,16 @@ SUMMARY_END = {"LOWER": "04-30", "D1": "04-30", "INTL": "06-30"}      # conventi
 
 
 def season_summaries_table(stores: Stores, games: pd.DataFrame, lower_lines: pd.DataFrame | None,
-                           periods: pd.DataFrame | None = None) -> pd.DataFrame | None:
+                           periods: pd.DataFrame | None = None, audit: dict | None = None) -> pd.DataFrame | None:
     """The ``season_summaries`` table: counts, level, competition, period end and release date (end + 1 day, A1).
 
-    International totals are dated by their competition-season (review 2026-11-27): the end of the league-season's dated
-    period in ``periods`` (source ``intl``). A conventional 30 June end released 1 July could expose the final totals of a
-    competition still running at the forecast cutoff; a total whose competition-season has no dated period cannot be
-    shown to be available and is left out. College seasons keep the conventional 30 April end (D-066)."""
+    International totals end at the later of their competition-season's tracked end and the conventional 30 June end
+    (review 2026-11-30). The tracked end is the end of the league-season's dated period in ``periods`` (source ``intl``),
+    built from the box scores we hold; a partly tracked league-season can end there before the competition really ends, so
+    the tracked end alone could release final totals early, and the conventional end alone could release the totals of a
+    competition still running on 1 July (review 2026-11-27). A total whose competition-season has no tracked period keeps
+    the conventional end. College seasons keep the conventional 30 April end (D-066). ``audit`` (optional) receives the
+    counts of international totals by the end they were given."""
     parts = []
     if lower_lines is not None and len(lower_lines):
         p = lower_lines[["player_id", "season"] + [c for c in SUMMARY_COUNTS if c in lower_lines.columns]].copy()
@@ -1057,6 +1060,8 @@ def season_summaries_table(stores: Stores, games: pd.DataFrame, lower_lines: pd.
     out["competition_id"] = out["competition_id"].astype("int64")
     out["period_end"] = pd.to_datetime(out["season"].astype(str) + "-" + out["level"].map(SUMMARY_END))
     intl = (out["level"] == "INTL").to_numpy()
+    dating = {"intl_totals": int(intl.sum()), "conventional_end_no_tracked_period": 0,
+              "conventional_end_after_tracked_end": 0, "tracked_end_after_conventional_end": 0}
     if intl.any():
         dated = pd.DataFrame(columns=["competition_id", "season", "end"])
         if periods is not None and len(periods):
@@ -1067,8 +1072,16 @@ def season_summaries_table(stores: Stores, games: pd.DataFrame, lower_lines: pd.
             dated["season"] = dated["season"].astype("int64")
         ends = (out[["competition_id", "season"]].merge(dated, on=["competition_id", "season"], how="left")["end"].to_numpy()
                 if len(dated) else np.full(len(out), np.datetime64("NaT"), dtype="datetime64[ns]"))
-        out.loc[intl, "period_end"] = pd.to_datetime(ends[intl])
-        out = out[~(intl & pd.isna(ends))].copy()          # no dated competition-season: availability unknown, left out
+        # Review 2026-11-30: the later of the tracked end and the conventional end; no tracked period -> the conventional end.
+        tracked = pd.Series(pd.to_datetime(ends), index=out.index)
+        conventional = out["period_end"]
+        later = intl & (tracked > conventional).to_numpy(dtype=bool)          # NaT compares False: those keep the conventional end
+        out.loc[later, "period_end"] = tracked[later]
+        dating.update(conventional_end_no_tracked_period=int((intl & tracked.isna().to_numpy()).sum()),
+                      conventional_end_after_tracked_end=int((intl & (tracked < conventional).to_numpy(dtype=bool)).sum()),
+                      tracked_end_after_conventional_end=int(later.sum()))
+    if audit is not None:
+        audit["season_summaries_intl_end"] = dating
     out["release_date"] = out["period_end"] + pd.Timedelta(days=1)
     out["channel"] = np.where(out["level"] == "INTL", "intl", "ncaa")
     out = out.sort_values(["player_id", "period_end", "level", "competition_id"]).reset_index(drop=True)
@@ -1725,7 +1738,7 @@ def build_tables(stores: Stores, *, seasons=(2003, 2026), lag_days: int = 1, gap
         changed = units["role"].astype(object).to_numpy() != units["role_upstream"].astype(object).to_numpy()
         audit["role_normalized_to_freshman"] = {int(s): int(n) for s, n in units.loc[changed].groupby("season").size().items()}
     audit["feature_blocks"] = block_coverage(units, games)
-    summaries = season_summaries_table(stores, games, aux.get("lower_division_lines"), periods)  # D-139; dated intl seasons
+    summaries = season_summaries_table(stores, games, aux.get("lower_division_lines"), periods, audit=audit)  # D-139; dated intl seasons
     if summaries is not None:
         aux["season_summaries"] = summaries
         audit["season_summaries"] = {f"{lv}:{ch}": int(n) for (lv, ch), n in summaries.groupby(["level", "channel"]).size().items()}
